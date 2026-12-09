@@ -1,0 +1,6 @@
+*.o
+server
+client
+parent_server
+child_server
+ref/
