@@ -20,9 +20,9 @@
 
 ### 1.1 接收端實作注意
 
-- TCP 是位元組串流：一次 `Read()` 可能只拿到半行，也可能拿到多行。**每個 fd 必須有自己的接收緩衝區**，累積到 `\n` 才切出一則訊息處理。
+- TCP 是位元組串流：一次 `read()` 可能只拿到半行，也可能拿到多行。**每個 fd 必須有自己的接收緩衝區**，累積到 `\n` 才切出一則訊息處理。
 - 不要在多 fd 的 `select()` 迴圈中混用 `Readline()`（unp 的 `readline` 內部有共用的 static 緩衝區，多連線時會錯亂，且會和 `select()` 的可讀判斷不同步）。
-- 送出時一則訊息用一次 `Writen()` 整行寫出。
+- 送出時一則訊息整行一次寫出。斷線相關的 wrapper 使用限制見 §10。
 
 ### 1.2 牌面字串（Card）
 
@@ -42,6 +42,17 @@ suit  := "S" | "H" | "D" | "C"        (黑桃 / 紅心 / 方塊 / 梅花)
 | `CCW` | 逆時針（**開局預設**） | seat 1 → 2 → 3 → 4 → 1 |
 | `CW`  | 順時針 | seat 4 → 3 → 2 → 1 → 4 |
 
+### 1.4 玩家連線狀態（Status）
+
+| 字串 | 遮罩字元 | 意義 |
+|------|----------|------|
+| `CONNECTED`    | `C` | 正常連線、可輸入 |
+| `AUTO_PLAY`    | `A` | 連線中但託管：輪到他時立即代打 |
+| `DISCONNECTED` | `D` | 連線異常中斷（未送 `LEAVE`） |
+| `LEFT`         | `L` | 主動離開（送了 `LEAVE`） |
+
+狀態轉換見 §7。
+
 ---
 
 ## 2. 訊息總覽
@@ -50,10 +61,11 @@ suit  := "S" | "H" | "D" | "C"        (黑桃 / 紅心 / 方塊 / 梅花)
 
 | 指令 | 格式 | 階段 | 說明 |
 |------|------|------|------|
-| `JOIN`  | `JOIN <nickname>` | 大廳 | 加入大廳。暱稱 1~16 字元，限 `[A-Za-z0-9_]` |
-| `START` | `START` | 大廳 | 房主要求以目前 2~3 人開局 |
-| `PLAY`  | `PLAY <index> [<arg>]` | 牌局 | 出第 `<index>` 張手牌，`<arg>` 見 §5 |
-| `QUIT`  | `QUIT` | 任何 | 主動離開，Server 視同斷線（EOF）處理 |
+| `JOIN`   | `JOIN <nickname>` | 大廳 | 加入大廳。暱稱 1~16 字元，限 `[A-Za-z0-9_]` |
+| `START`  | `START` | 大廳 | 房主要求以目前 2~3 人開局 |
+| `PLAY`   | `PLAY <index> [<arg>]` | 牌局 | 出第 `<index>` 張手牌，`<arg>` 見 §5 |
+| `LEAVE`  | `LEAVE` | 任何 | 主動離線（`Ctrl+C`）。送出後 Client 立即關閉連線，不等待回應 |
+| `RESUME` | `RESUME` | 牌局 | 託管中（`AUTO_PLAY`）的玩家恢復為 `CONNECTED`；其他狀態下送出則忽略、不回應 |
 
 ### 2.2 Server → Client
 
@@ -63,15 +75,17 @@ suit  := "S" | "H" | "D" | "C"        (黑桃 / 紅心 / 方塊 / 梅花)
 | `LOBBY`     | `LOBBY <count> <host_nick> [<nick2> ...]` | 大廳全體 | Parent |
 | `GAMESTART` | `GAMESTART <n> <your_seat> <nick1> ... <nickN>` | 該玩家（每人 your_seat 不同） | Child |
 | `HAND`      | `HAND <card1> ... <cardK>` | **僅該玩家（私訊）** | Child |
-| `STATE`     | `STATE <total> <turn_seat> <dir> <last_card> <alive_mask> <time_left>` | 房內全體 | Child |
+| `STATE`     | `STATE <total> <turn_seat> <dir> <last_card> <alive_mask> <time_left> <status_mask>` | 房內全體 | Child |
 | `PLAYED`    | `PLAYED <seat> <card> <total> [<arg>]` | 房內全體 | Child |
-| `TIMEOUT`   | `TIMEOUT <seat>` | 房內全體 | Child |
+| `AUTO`      | `AUTO <seat> <reason>` | 房內全體 | Child |
+| `PSTATUS`   | `PSTATUS <seat> <status>` | 房內全體 | Child |
 | `RESHUFFLE` | `RESHUFFLE <deck_count>` | 房內全體 | Child |
-| `ELIM`      | `ELIM <seat> <reason>` | 房內全體 | Child |
+| `ELIM`      | `ELIM <seat> BUST` | 房內全體 | Child |
 | `GAMEOVER`  | `GAMEOVER <winner_seat> <winner_nick>` | 房內全體 | Child |
 | `ERROR`     | `ERROR <code> <message...>` | 出錯的那位玩家 | Parent / Child |
 | `INFO`      | `INFO <text...>` | 任意 | Parent / Child |
 
+- 「房內全體」指所有 fd 仍開著的玩家（`CONNECTED` / `AUTO_PLAY`，含已淘汰的觀戰者）。`DISCONNECTED` / `LEFT` 的 fd 已關閉，不再送任何訊息。
 - `ERROR` 與 `INFO` 的最後一個欄位是**自由文字**（可含空白，直到行尾），僅供顯示；程式邏輯只能依 `<code>` 判斷。
 - Client 遇到不認得的訊息關鍵字時**必須忽略**該行（不可當機），以便日後擴充。
 
@@ -91,10 +105,12 @@ S: LOBBY <count> <host_nick> ...        (廣播給大廳所有人，含剛加入
 - `JOIN` 失敗時回 `ERROR`，連線保持，Client 可修改暱稱後重送。
 - `LOBBY` 的暱稱依加入順序排列，**第一個就是房主**。
 
-### 3.2 人數同步
+### 3.2 人數同步與離開
 
-大廳成員有任何變動（加入、斷線）時，Parent 都要對大廳全體重送一次 `LOBBY`。
-房主斷線時，由加入順序下一位遞補為房主（自然反映在 `LOBBY` 的第一個暱稱）。
+- 大廳成員有任何變動（加入、離開）時，Parent 都要對大廳全體重送一次 `LOBBY`。
+- 大廳中收到 `LEAVE`、`read()` 回傳 0 或錯誤，一律：`Close()` 該 fd、移出大廳、廣播新的 `LOBBY`。大廳階段**沒有** `DISCONNECTED`/`LEFT` 的區分，也不保留座位。
+- 房主離開時，由加入順序下一位遞補為房主（自然反映在 `LOBBY` 的第一個暱稱）。
+- Client 在大廳（尚未收到 `GAMESTART`）按 `Ctrl+D` 時，因沒有牌局可觀看，**視同 `Ctrl+C`**：送 `LEAVE` 並結束。
 
 ### 3.3 開局
 
@@ -107,7 +123,7 @@ S: LOBBY <count> <host_nick> ...        (廣播給大廳所有人，含剛加入
 
 1. Parent `fork()`。
 2. **Parent**：`Close()` 這批玩家的 `connfd`、清空大廳。此後 Parent **不得再對這批 fd 寫入任何訊息**。
-3. **Child**：`Close(listenfd)`，依大廳順序分配 seat 1~N，然後依序送出：
+3. **Child**：`Close(listenfd)`，依大廳順序分配 seat 1~N，所有人狀態為 `CONNECTED`，然後依序送出：
    1. 對每位玩家各送一則 `GAMESTART <n> <your_seat> <nick1> ... <nickN>`
    2. 對每位玩家各送一則 `HAND ...`（5 張）
    3. 廣播 `STATE ...`（第一位出牌者為 seat 1，總點數 0，方向 `CCW`，上一張 `NONE`）
@@ -123,27 +139,28 @@ HAND <card1> <card2> <card3> <card4> <card5>
 ```
 
 - 只送給手牌擁有者。卡牌順序即 `PLAY <index>` 的編號（第一張為 index 1）。
-- 送出時機：開局、該玩家每次出牌（含逾時自動出牌）並補牌之後。
-- 被淘汰的玩家不再收到 `HAND`。
+- 送出時機：開局、該玩家每次出牌（含代打）並補牌之後。
+- 被淘汰的玩家，以及 `DISCONNECTED` / `LEFT` 的玩家不再收到 `HAND`（`AUTO_PLAY` 仍會收到）。
 - 正常情況固定 5 張；Client 須以實際欄位數為準，不可寫死 5。
 
 ### 4.2 `STATE` — 公開盤面
 
 ```
-STATE <total> <turn_seat> <dir> <last_card> <alive_mask> <time_left>
+STATE <total> <turn_seat> <dir> <last_card> <alive_mask> <time_left> <status_mask>
 ```
 
 | 欄位 | 型別 | 說明 |
 |------|------|------|
-| `total`      | 0~99 整數 | 目前桌面總點數 |
-| `turn_seat`  | 1~N | 當前輪到的出牌者 |
-| `dir`        | `CCW` / `CW` | 目前出牌方向 |
-| `last_card`  | card / `NONE` | 上一張被打出的牌 |
-| `alive_mask` | N 個字元的 `0`/`1` 字串 | 第 i 個字元代表 seat i 是否存活，例如 `1101` 表示 seat 3 已淘汰 |
-| `time_left`  | 秒數 | 當前出牌者剩餘秒數（換人時為 `30`） |
+| `total`       | 0~99 整數 | 目前桌面總點數 |
+| `turn_seat`   | 1~N | 當前輪到的出牌者 |
+| `dir`         | `CCW` / `CW` | 目前出牌方向 |
+| `last_card`   | card / `NONE` | 上一張被打出的牌 |
+| `alive_mask`  | N 個 `0`/`1` 字元 | 第 i 個字元代表 seat i 是否存活，例如 `1101` 表示 seat 3 已淘汰 |
+| `time_left`   | 秒數 | 當前出牌者剩餘秒數。`CONNECTED` 者換人時為 `30`；當前出牌者非 `CONNECTED` 時為 `0`（表示即將立即代打） |
+| `status_mask` | N 個 `C`/`A`/`D`/`L` 字元 | 第 i 個字元代表 seat i 的連線狀態（§1.4），與是否存活無關，例如 `CALC` |
 
 - 每次「輪到誰」改變之後都會廣播一次 `STATE`，Client 以最新一則為準重新渲染整個盤面。
-- Client 收到 `STATE` 時，若 `turn_seat == your_seat` 才解除出牌鎖定。
+- Client 收到 `STATE` 時，若 `turn_seat == your_seat` 且自己的狀態是 `C`，才解除出牌鎖定。
 
 ### 4.3 `PLAYED` — 出牌事件
 
@@ -153,7 +170,7 @@ PLAYED <seat> <card> <total> [<arg>]
 
 - `<total>`：結算**後**的總點數（爆點時見 §8 的回溯規則）。
 - `<arg>`：與出牌時相同 —— 10/Q 為 `+` 或 `-`；5 為目標 seat；其他牌省略。
-- 逾時自動出牌也用 `PLAYED` 廣播，前面會先有一則 `TIMEOUT`。
+- 代打的出牌也用 `PLAYED` 廣播，前面一定緊接一則 `AUTO`（§7.4）。
 
 ### 4.4 `RESHUFFLE` — 牌堆重洗
 
@@ -186,12 +203,13 @@ PLAY <index> <seat>     5：指定下一位出牌者
 | `K` | 否 | 總點數直接設為 99 |
 
 - 不需 arg 的牌如果多帶了 arg → `ERROR BAD_ARG`。
-- 合法出牌後的訊息順序（同一次處理內連續送出）：
-  1. 廣播 `PLAYED`
-  2. （若需要）廣播 `RESHUFFLE`
-  3. （若爆點）廣播 `ELIM <seat> BUST`
-  4. 私訊出牌者新的 `HAND`（若未被淘汰）
-  5. 若只剩 1 人存活：廣播 `GAMEOVER`；否則廣播 `STATE`
+- 合法出牌（含代打）後的訊息順序（同一次處理內連續送出）：
+  1. （代打時）廣播 `AUTO <seat> <reason>`
+  2. 廣播 `PLAYED`
+  3. （若需要）廣播 `RESHUFFLE`
+  4. （若爆點）廣播 `ELIM <seat> BUST`
+  5. 私訊出牌者新的 `HAND`（若未被淘汰且 fd 仍開著）
+  6. 若牌局結束（§7.5）：廣播 `GAMEOVER`；否則廣播 `STATE`
 
 ---
 
@@ -213,7 +231,7 @@ ERROR <code> <message...>
 | `NOT_JOINED`      | 大廳 | 尚未 JOIN 就送 START / PLAY |
 | `NOT_HOST`        | 大廳 | 非房主送 `START` |
 | `NOT_ENOUGH_PLAYERS` | 大廳 | 大廳不足 2 人時送 `START` |
-| `NOT_PLAYING`     | 大廳 | 在大廳送 `PLAY` |
+| `NOT_PLAYING`     | 大廳 | 在大廳送 `PLAY` / `RESUME` |
 | `NOT_YOUR_TURN`   | 牌局 | 非當前回合玩家送 `PLAY` |
 | `ELIMINATED`      | 牌局 | 已淘汰（觀戰中）的玩家送 `PLAY` |
 | `BAD_INDEX`       | 牌局 | index 不是 1~手牌張數的整數 |
@@ -222,60 +240,112 @@ ERROR <code> <message...>
 | `BAD_TARGET`      | 牌局 | 5 的目標 seat 不存在、已淘汰、或是自己 |
 | `GAME_IN_PROGRESS`| 牌局 | 牌局中送 `JOIN` / `START` |
 
+- `LEAVE` 永遠不會產生 `ERROR`（Client 送出後就關閉連線，收不到）。
+- `RESUME` 在牌局中但自己不是 `AUTO_PLAY` 時直接忽略，不回 `ERROR`。
+
 > Client 端的「觀戰鎖定」只是 UX 優化；Server **必須**自行檢查上表所有條件，不可信任 Client。
 > 牌局相關 code 與 `game_logic.h` 的 `GlError` 一一對應，字串由 `gl_error_code()` 產生。
 
 ---
 
-## 7. 逾時、斷線與淘汰
+## 7. 連線狀態、逾時、離線與淘汰
 
-### 7.1 30 秒回合倒數
+### 7.1 `Ctrl+C` 與 `Ctrl+D` 的差異
 
-- 每次輪到新玩家時，Child 設定 `turn_deadline = time(NULL) + 30`，並在 `STATE` 帶 `time_left = 30`。
-- 非當前玩家的任何輸入（包含被 `ERROR` 拒絕的 `PLAY`）**都不會**重置倒數；當前玩家送出非法 `PLAY` 也不會重置。
-- 逾時時 Child 代為出牌（規則見 §8.3），並依序送出：
+| | `Ctrl+C`（離線） | `Ctrl+D`（停止輸入、繼續觀戰） |
+|---|---|---|
+| Client 偵測 | `SIGINT` | `stdin` 讀到 `EOF` |
+| Client 送出 | `LEAVE\n` | **不送任何訊息** |
+| Client 連線 | 關閉 `sockfd` 並結束程式 | **保持** `sockfd`；只把 `STDIN_FILENO` 移出 `select()` 集合 |
+| Server 看到 | `LEAVE`（或之後的 `read()` = 0） | 什麼都沒有 |
+| Server 狀態 | → `LEFT`（沒收到 `LEAVE` 就斷線則為 `DISCONNECTED`） | 維持 `CONNECTED`，第一次逾時後 → `AUTO_PLAY` |
+| 輪到他時 | **不等倒數，立即代打** | 第一次：等 30 秒後代打；之後（已 `AUTO_PLAY`）立即代打 |
+| 牌局結束 | 座位釋放，收不到 `GAMEOVER` | 收到 `GAMEOVER`；標記為不參與下一局發牌 |
+
+> 大廳階段（收到 `GAMESTART` 之前）的 `Ctrl+D` 視同 `Ctrl+C`，見 §3.2。
+
+### 7.2 狀態轉換表（牌局中，Child Server）
+
+| 目前狀態 | 事件 | 新狀態 | Server 動作 |
+|----------|------|--------|-------------|
+| `CONNECTED` | 自己的回合 30 秒逾時 | `AUTO_PLAY` | 廣播 `PSTATUS <seat> AUTO_PLAY`，再代打（`AUTO <seat> TIMEOUT`） |
+| `AUTO_PLAY` | 收到 `RESUME` | `CONNECTED` | 廣播 `PSTATUS <seat> CONNECTED`（下次輪到他時才恢復 30 秒倒數） |
+| `CONNECTED` / `AUTO_PLAY` | 收到 `LEAVE` | `LEFT` | `Close()` fd，廣播 `PSTATUS <seat> LEFT` |
+| `CONNECTED` / `AUTO_PLAY` | `read()` 回傳 0、`read()` 錯誤（`ECONNRESET` 等）、寫入失敗（`EPIPE`） | `DISCONNECTED` | `Close()` fd，廣播 `PSTATUS <seat> DISCONNECTED` |
+| `DISCONNECTED` / `LEFT` | — | （終態） | 本版本不支援重連；座位保留到整局結算後釋放 |
+
+- 離線（`DISCONNECTED` / `LEFT`）**不等於淘汰**：玩家保留座位與手牌、仍參與輪轉，由 Server 代打直到爆點或牌局結束。`alive_mask` 只反映是否爆點。
+- 連線狀態與是否存活互相獨立：已淘汰的觀戰者 `LEAVE` / 斷線時同樣廣播 `PSTATUS`，但不影響輪轉。
+- 離線當下**正好輪到他**時，Child 在廣播 `PSTATUS` 後**立即代打**並推進回合，不等倒數。
 
 ```
-TIMEOUT <seat>
-PLAYED <seat> <card> <total> [<arg>]
-(ELIM <seat> BUST)                 ← 僅當被迫打出爆點牌
-HAND ...                           ← 私訊，未淘汰時
-STATE ... / GAMEOVER ...
+            回合逾時                RESUME
+CONNECTED ───────────▶ AUTO_PLAY ─────────▶ CONNECTED
+    │                      │
+    ├── LEAVE ─────────────┼──────────────▶ LEFT          (終態)
+    └── read()=0 / 錯誤 ───┴──────────────▶ DISCONNECTED  (終態)
 ```
 
-### 7.2 斷線（EOF / `QUIT` / `Read` 錯誤）
+### 7.3 30 秒回合倒數
 
-- **大廳中**：Parent 關閉該 fd、移出大廳，廣播新的 `LOBBY`。
-- **牌局中**：Child 立刻 `Close()` 該 fd，將其手牌放入棄牌堆，並廣播：
+- 每次輪到 `CONNECTED` 玩家時，Child 設定 `turn_deadline = time(NULL) + 30`，並在 `STATE` 帶 `time_left = 30`。
+- 輪到 `AUTO_PLAY` / `DISCONNECTED` / `LEFT` 玩家時不設倒數：廣播 `STATE`（`time_left = 0`）後立即代打。
+- 非當前玩家的任何輸入（包含被 `ERROR` 拒絕的 `PLAY`、`RESUME`）**都不會**重置倒數；當前玩家送出非法 `PLAY` 也不會重置。
 
-```
-ELIM <seat> DISCONNECT
-STATE ...                          ← 若斷線者是當前玩家，turn_seat 換下一位且 time_left = 30
-GAMEOVER ...                       ← 若存活者只剩 1 人（取代 STATE）
-```
-
-- 已被淘汰（觀戰中）的玩家斷線時，只需關閉 fd，不需廣播 `ELIM`（他已經淘汰過了）。
-
-### 7.3 淘汰 `ELIM`
+### 7.4 代打 `AUTO`
 
 ```
-ELIM <seat> <reason>
+AUTO <seat> <reason>
 ```
 
-| reason | 意義 |
+| reason | 觸發 |
 |--------|------|
-| `BUST`       | 出牌後總點數超過 99（包含逾時被迫打出爆點牌） |
-| `DISCONNECT` | 斷線、`Ctrl+D` 或 `QUIT` |
+| `TIMEOUT`      | `CONNECTED` 玩家 30 秒逾時（同時轉為 `AUTO_PLAY`） |
+| `AUTO_PLAY`    | 輪到已託管的玩家 |
+| `DISCONNECTED` | 輪到（或正在輪到時）斷線的玩家 |
+| `LEFT`         | 輪到（或正在輪到時）`LEAVE` 的玩家 |
 
-被淘汰但仍連線的玩家成為**觀戰者**：繼續收到所有廣播（`STATE`/`PLAYED`/...），但不再收到 `HAND`，送 `PLAY` 會得到 `ERROR ELIMINATED`。
+代打選牌規則見 §8.3；`AUTO` 之後的訊息順序同 §5。
 
-### 7.4 結束 `GAMEOVER`
+### 7.5 淘汰與牌局結束
 
 ```
+ELIM <seat> BUST
 GAMEOVER <winner_seat> <winner_nick>
 ```
 
-存活者剩 1 人時廣播。送出後 Child 關閉所有玩家連線並 `exit()`；Client 收到後顯示結果，讀到 EOF 即結束程式。
+- `ELIM` 只有 `BUST` 一種原因（包含代打被迫打出爆點牌）。離線不會觸發 `ELIM`。
+- 被淘汰但仍連線的玩家成為**觀戰者**：繼續收到所有廣播，但不再收到 `HAND`，送 `PLAY` 會得到 `ERROR ELIMINATED`。
+- 牌局結束條件（每次出牌、狀態變更後檢查）：
+  1. 存活者只剩 1 人 → `GAMEOVER <seat> <nick>`。
+  2. 存活玩家中**沒有任何 `CONNECTED` 玩家**（全部託管或離線）→ `GAMEOVER 0 NONE`（無勝者），避免全由代打互打的無限迴圈。
+- 送出 `GAMEOVER` 後 Child 關閉所有玩家連線並 `exit()`。所有 fd 都已關閉（無人可通知）時，Child 直接 `exit()`。
+- 結算時狀態不是 `CONNECTED` 的玩家會被標記 `sit_out_next`（不參與下一局發牌）。本版本一個 Child 只打一局，此旗標保留給日後「再來一局」功能使用。
+- Client 收到 `GAMEOVER` 後顯示結果，讀到 socket `EOF` 即結束程式（`Ctrl+D` 觀戰者也是在這時結束）。
+
+### 7.6 Child Server 主迴圈（參考）
+
+```
+for (;;) {
+    /* 1. 當前玩家不是 CONNECTED：不進 select，直接代打（可能連續多人） */
+    while (room.phase == ROOM_PLAYING && gl_should_auto_play_now(&room)) {
+        gl_auto_play(&room, gl_auto_reason_for(cur_status), &res);
+        broadcast AUTO / PLAYED / ... / STATE or GAMEOVER;
+        if (輪到 CONNECTED 玩家) turn_deadline = time(NULL) + 30;
+    }
+    if (room.phase != ROOM_PLAYING) break;
+
+    /* 2. 依絕對時間重算 timeout（CLAUDE.md Timer 規範） */
+    tv.tv_sec = turn_deadline - time(NULL); if (tv.tv_sec < 0) tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    n = select(maxfd + 1, &rset, NULL, NULL, &tv);
+
+    /* 3. 逾時：標記 AUTO_PLAY → PSTATUS → 檢查結束條件 → 代打(TIMEOUT) */
+    /* 4. 可讀的 fd：read() 0/錯誤 → DISCONNECTED；LEAVE → LEFT；RESUME；PLAY */
+    /*    離線者若為 current，下一圈第 1 步會立即代打 */
+}
+送出 GAMEOVER（若尚未送）、Close 所有 fd、exit(0);
+```
 
 ---
 
@@ -284,22 +354,26 @@ GAMEOVER <winner_seat> <winner_nick>
 1. **總點數下限**：10/Q 減點後低於 0 時，總點數設為 **0**（不會因此淘汰）。
 2. **爆點回溯**：出牌後總點數 > 99 時，該玩家淘汰；**總點數回到出牌前的值**，被打出的牌仍進棄牌堆並成為 `last_card`，下一位玩家從原本的總點數接續。
    `PLAYED` 的 `<total>` 欄位即為回溯後的值。
-3. **逾時自動出牌**：從手牌 index 1 開始依序找第一張「安全牌」（打出後 ≤ 99）：
+3. **代打選牌**（逾時、託管、離線共用）：從手牌 index 1 開始依序找第一張「安全牌」（打出後 ≤ 99）：
    - 10 / Q 一律選 `-`（因此必為安全牌）
    - 5 的目標選「目前方向上的下一位存活玩家」
    - 4 / J / K 一律安全
    找不到安全牌時強制打出 index 1，觸發 §8.2 爆點淘汰。
-4. **5 的目標**：必須是存活中且**不是自己**的玩家。
+4. **5 的目標**：必須是存活中且**不是自己**的玩家（離線但未爆點的玩家可以被指定）。
 5. **4 在 2 人局**：方向照常反轉（`STATE` 的 `dir` 會改變），但下一位仍是另一位玩家。
 6. **J (Pass)**：總點數不變，輪到目前方向上的下一位存活玩家。
-7. **下一位出牌者**：一律跳過已淘汰座位。
-8. **補牌**：出牌後立刻從牌堆補 1 張；牌堆空了先把棄牌堆洗回牌堆（廣播 `RESHUFFLE`）。被淘汰者不補牌，其手牌全部進棄牌堆。
+7. **下一位出牌者**：一律跳過已淘汰座位；**不**跳過離線或託管的座位（輪到時代打）。
+8. **補牌**：出牌後立刻從牌堆補 1 張；牌堆空了先把棄牌堆洗回牌堆（廣播 `RESHUFFLE`）。被淘汰者不補牌，其手牌全部進棄牌堆。離線者照常補牌（只是不送 `HAND`）。
 
 ---
 
 ## 9. 完整範例
 
-以下 `>` 為 Client 送出、`<` 為 Server 送出。三人：alice、bob、carol。
+以下 `>` 為 Client 送出、`<` 為 Server 送出。
+
+### 9.1 三人局：逾時託管、RESUME、Ctrl+C
+
+三人：alice、bob、carol。
 
 ```
 # --- 大廳（Parent）---
@@ -323,7 +397,7 @@ carol< GAMESTART 3 3 alice bob carol
 alice< HAND 7H QS 4D 5C KH
 bob  < HAND 9S 10C AD JD 3H
 carol< HAND 2C 6D 8S QH 5S
-all  < STATE 0 1 CCW NONE 111 30
+all  < STATE 0 1 CCW NONE 111 30 CCC
 
 bob  > PLAY 1
 bob  < ERROR NOT_YOUR_TURN it is not your turn
@@ -333,43 +407,97 @@ alice< ERROR MISSING_ARG Q requires + or -
 alice> PLAY 2 +
 all  < PLAYED 1 QS 20 +
 alice< HAND 7H 4D 5C KH 6S
-all  < STATE 20 2 CCW QS 111 30
+all  < STATE 20 2 CCW QS 111 30 CCC
 
 bob  > PLAY 2 -
 all  < PLAYED 2 10C 10 -
 bob  < HAND 9S AD JD 3H 8H
-all  < STATE 10 3 CCW 10C 111 30
+all  < STATE 10 3 CCW 10C 111 30 CCC
 
 carol> PLAY 5 1
 all  < PLAYED 3 5S 10 1
 carol< HAND 2C 6D 8S QH 4S
-all  < STATE 10 1 CCW 5S 111 30
+all  < STATE 10 1 CCW 5S 111 30 CCC
 
 alice> PLAY 4
 all  < PLAYED 1 KH 99
 alice< HAND 7H 4D 5C 6S 2D
-all  < STATE 99 2 CCW KH 111 30
+all  < STATE 99 2 CCW KH 111 30 CCC
 
-# bob 30 秒未出牌：手牌 9S AD JD 3H 8H，第一張安全牌是 JD (index 3)
-all  < TIMEOUT 2
+# bob 30 秒未出牌 → 轉為託管，代打第一張安全牌 JD (index 3)
+all  < PSTATUS 2 AUTO_PLAY
+all  < AUTO 2 TIMEOUT
 all  < PLAYED 2 JD 99
 bob  < HAND 9S AD 3H 8H 7C
-all  < STATE 99 3 CCW JD 111 30
+all  < STATE 99 3 CCW JD 111 30 CAC
+
+# bob 回到鍵盤前打字，Client 發現自己是 A，先送 RESUME
+bob  > RESUME
+all  < PSTATUS 2 CONNECTED
 
 carol> PLAY 1
 all  < PLAYED 3 2C 99
 all  < ELIM 3 BUST
-all  < STATE 99 1 CCW 2C 110 30
+all  < STATE 99 1 CCW 2C 110 30 CCC
 
 alice> PLAY 2
 all  < PLAYED 1 4D 99
 alice< HAND 7H 5C 6S 2D JS
-all  < STATE 99 2 CW 4D 110 30
+all  < STATE 99 2 CW 4D 110 30 CCC
 
-# bob 按 Ctrl+D
-all  < ELIM 2 DISCONNECT
+# 輪到 bob，bob 按 Ctrl+C：Client 送 LEAVE 後關閉連線
+bob  > LEAVE
+# Server 不等倒數，立即代打。bob 手牌 9S AD 3H 8H 7C 在 99 點時沒有安全牌 → 強制打 index 1
+all  < PSTATUS 2 LEFT
+all  < AUTO 2 LEFT
+all  < PLAYED 2 9S 99
+all  < ELIM 2 BUST
 all  < GAMEOVER 1 alice
-(Server 關閉所有連線)
+(Child 關閉所有連線並結束；carol 是觀戰者，也收到 GAMEOVER)
+```
+
+（`all` 指當下 fd 仍開著的玩家；bob 送出 `LEAVE` 後就收不到後續訊息。）
+
+### 9.2 兩人局：Ctrl+D 觀戰
+
+dave (seat 1)、erin (seat 2)。輪到 erin 時，erin 按了 `Ctrl+D`。
+
+```
+all  < STATE 40 2 CCW 7H 11 30 CC
+# erin 的 Client：stdin EOF → 停止讀鍵盤，不送任何訊息，sockfd 保持開啟
+(30 秒後)
+all  < PSTATUS 2 AUTO_PLAY
+all  < AUTO 2 TIMEOUT
+all  < PLAYED 2 10S 30 -
+erin < HAND ...
+all  < STATE 30 1 CCW 10S 11 30 CA
+
+dave > PLAY 1
+all  < PLAYED 1 9C 39
+dave < HAND ...
+all  < STATE 39 2 CCW 9C 11 0 CA      ← erin 已託管，time_left = 0
+all  < AUTO 2 AUTO_PLAY               ← 立即代打，不等 30 秒
+all  < PLAYED 2 ...
+...
+all  < GAMEOVER 1 dave                ← erin 仍連線，看得到結算畫面
+(Child 關閉連線 → erin 的 Client 讀到 socket EOF 後結束)
 ```
 
 > 沒有 arg 的訊息直接以 `\n` 結尾，行尾**不可**留空白，例如 `PLAYED 1 KH 99\n`。
+
+---
+
+## 10. 斷線處理的實作注意（unp wrapper 限制）
+
+unp 的 wrapper 遇到錯誤會呼叫 `err_sys()` 直接結束**整個行程**，在下列地方必須改用原始系統呼叫並自行處理錯誤：
+
+| 位置 | 不可用 | 改用 | 原因 |
+|------|--------|------|------|
+| Server 讀玩家 fd | `Read()` | `read()`：`0` 或 `<0`（`EINTR` 除外）→ `DISCONNECTED` | `ECONNRESET` 會讓 `Read()` 結束整個 Child，全房間一起斷 |
+| Server 寫玩家 fd | `Writen()` | `writen()`：回傳 `!= len` → `DISCONNECTED` | 對已斷線的對端寫入會 `EPIPE`。Child 開頭需 `Signal(SIGPIPE, SIG_IGN)`，否則 `SIGPIPE` 直接殺掉 Child |
+| Client 主迴圈 | `Select()` | `select()`：`< 0 && errno == EINTR` → 檢查 `SIGINT` 旗標 | 有 `SIGINT` handler 時 `select()` 會以 `EINTR` 返回（Linux 上 `select` 不受 `SA_RESTART` 自動重啟） |
+| Parent 主迴圈 | `Select()` | `select()`：`EINTR` 時 `continue` | 同理，`SIGCHLD` 會打斷 Parent 的 `select()` |
+
+- **廣播中途發現寫入失敗**：不要在廣播迴圈裡直接觸發代打（會遞迴送訊息）。先把該玩家標記為待處理，廣播完再統一呼叫 `gl_player_leave()` 並廣播 `PSTATUS`。
+- **Client `SIGINT`**：handler 內只做 `got_sigint = 1;`（`static volatile sig_atomic_t`）。主迴圈 `select()` 返回後檢查旗標：`writen(sockfd, "LEAVE\n", 6)`（忽略錯誤）→ `close(sockfd)` → `exit(0)`。另一種做法是 handler 內直接 `write(sockfd, "LEAVE\n", 6); _exit(0);`（兩者都是 async-signal-safe）。尚未 `JOIN` 時直接結束即可。
+- **Client `Ctrl+D`**：建議用 `read(STDIN_FILENO, ...)` 回傳 `0` 判斷 `EOF`；若用 `fgets() == NULL`，注意 stdio 緩衝會和 `select()` 的可讀判斷不同步（UNPv1 §6.5）。偵測到後 `FD_CLR(STDIN_FILENO, &allset)`、設 `stdin_eof = 1`，之後只讀 `sockfd`。

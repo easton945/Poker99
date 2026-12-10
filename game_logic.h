@@ -8,7 +8,7 @@
  *     協定 (PROTOCOL.md) 上是 1-based。轉換點只有兩處：
  *       (1) gl_parse_play()      把 Client 的 "PLAY ..." 參數轉成 0-based
  *       (2) Server 組訊息時自行 +1
- *   - 規則判定細節以 PROTOCOL.md §8 為準。
+ *   - 規則判定細節以 PROTOCOL.md §8 為準；連線狀態機見 PROTOCOL.md §7。
  *   - 亂數使用 rand()；Server 啟動時呼叫一次 srand()，測試可 srand(固定值) 重現結果。
  */
 #ifndef GAME_LOGIC_H
@@ -29,6 +29,11 @@
 #define GL_NICK_MAX         16      /* 暱稱最大字元數（不含 '\0'） */
 #define GL_CARD_STR_MAX     4       /* "10H" + '\0' */
 #define PROTO_MAX_LINE      256     /* 單行訊息上限（含 '\n'） */
+#define GL_RECONNECT_GRACE  0       /* 斷線重連寬限秒數；0 = 本版本不支援重連 */
+
+/* gl_check_winner() 的特殊回傳值 */
+#define GL_GAME_CONTINUES   (-1)    /* 牌局繼續 */
+#define GL_NO_WINNER        (-2)    /* 牌局結束但無勝者（存活者中已無 CONNECTED） */
 
 /* 牌面點數 rank：1=A, 2~10, 11=J, 12=Q, 13=K；0 代表「沒有牌」 */
 #define GL_RANK_NONE        0
@@ -71,21 +76,45 @@ typedef enum {
     ROOM_FINISHED = 2   /* 已分出勝負                */
 } RoomPhase;
 
-/* 淘汰原因，對應 PROTOCOL.md 的 ELIM <reason> */
+/* 淘汰原因，對應 PROTOCOL.md 的 ELIM <reason>。離線不會淘汰，故只有 BUST。 */
 typedef enum {
     ELIM_NONE       = 0,
-    ELIM_BUST       = 1,
-    ELIM_DISCONNECT = 2
+    ELIM_BUST       = 1
 } ElimReason;
 
+/* 玩家連線狀態（PROTOCOL.md §1.4 / §7.2），與 alive（是否爆點）互相獨立。
+ *
+ *            回合逾時                RESUME
+ * CONNECTED ───────────▶ AUTO_PLAY ─────────▶ CONNECTED
+ *     │                      │
+ *     ├── LEAVE ─────────────┼──────────────▶ LEFT          (終態)
+ *     └── read()=0 / 錯誤 ───┴──────────────▶ DISCONNECTED  (終態)
+ */
+typedef enum {
+    PLAYER_CONNECTED    = 0,    /* 'C' 正常連線、可輸入；輪到時等 30 秒 */
+    PLAYER_AUTO_PLAY    = 1,    /* 'A' 連線中但託管（逾時過一次或 Ctrl+D）；輪到時立即代打 */
+    PLAYER_DISCONNECTED = 2,    /* 'D' 連線異常中斷（未送 LEAVE）；fd 已關閉，輪到時立即代打 */
+    PLAYER_LEFT         = 3     /* 'L' 主動 LEAVE（Ctrl+C）；fd 已關閉，輪到時立即代打 */
+} PlayerStatus;
+
+/* 代打原因，對應 PROTOCOL.md 的 AUTO <seat> <reason> */
+typedef enum {
+    AUTO_REASON_TIMEOUT      = 0,   /* "TIMEOUT"：CONNECTED 玩家逾時 */
+    AUTO_REASON_AUTO_PLAY    = 1,   /* "AUTO_PLAY"：輪到託管玩家 */
+    AUTO_REASON_DISCONNECTED = 2,   /* "DISCONNECTED" */
+    AUTO_REASON_LEFT         = 3    /* "LEFT" */
+} AutoReason;
+
 typedef struct {
-    char       nick[GL_NICK_MAX + 1];
-    int        fd;              /* 本模組不使用；供 Server 綁定連線，未連線為 -1 */
-    Card       hand[GL_HAND_SIZE];
-    int        hand_count;
-    int        alive;           /* 1 = 仍在牌局中；0 = 已淘汰（可能仍在觀戰） */
-    int        connected;       /* 1 = 連線中；0 = 已斷線 */
-    ElimReason elim_reason;
+    char         nick[GL_NICK_MAX + 1];
+    int          fd;            /* 本模組不使用；供 Server 綁定連線。DISCONNECTED/LEFT 後為 -1 */
+    Card         hand[GL_HAND_SIZE];
+    int          hand_count;
+    int          alive;         /* 1 = 仍在牌局中；0 = 已爆點淘汰（可能仍在觀戰） */
+    ElimReason   elim_reason;
+    PlayerStatus status;        /* 連線狀態，見上方狀態機 */
+    int          sit_out_next;  /* 1 = 不參與下一局發牌（進入 AUTO_PLAY / 離線時設為 1，
+                                   RESUME 時清為 0）；本版本一局一 Child，保留給「再來一局」 */
 } Player;
 
 typedef struct {
@@ -103,7 +132,7 @@ typedef struct {
     CardPile  deck;                     /* 抽牌堆 */
     CardPile  discard;                  /* 棄牌堆 */
 
-    int       winner;                   /* 勝者 seat；未分勝負為 -1 */
+    int       winner;                   /* 勝者 seat；GL_GAME_CONTINUES 或 GL_NO_WINNER */
 } Room;
 
 /* 一次出牌動作（皆為 0-based） */
@@ -115,7 +144,9 @@ typedef struct {
 
 /* 一次出牌（含逾時代打、斷線處理）的結算結果，供 Server 組廣播訊息 */
 typedef struct {
-    int       seat;          /* 出牌者 */
+    int        seat;          /* 出牌者 */
+    int        auto_played;   /* 1 = 這次是代打（Server 需先廣播 AUTO） */
+    AutoReason auto_reason;   /* auto_played 時有效 */
     Card      card;          /* 打出的牌 */
     int       sign;          /* 同 PlayAction.sign   */
     int       target;        /* 同 PlayAction.target */
@@ -125,8 +156,8 @@ typedef struct {
     int       reshuffled;    /* 1 = 補牌時棄牌堆重洗回牌堆 */
     int       dir_changed;   /* 1 = 打出 4 */
     int       next_seat;     /* 下一位出牌者；遊戲結束時為 -1 */
-    int       game_over;     /* 1 = 只剩一人存活 */
-    int       winner;        /* game_over 時的勝者 seat，否則 -1 */
+    int       game_over;     /* 1 = 牌局結束（只剩一人存活，或存活者中已無 CONNECTED） */
+    int       winner;        /* 勝者 seat；無勝者為 GL_NO_WINNER；未結束為 GL_GAME_CONTINUES */
 } PlayResult;
 
 /* 錯誤碼；字串對應 PROTOCOL.md §6，用 gl_error_code() 取得 */
@@ -149,7 +180,8 @@ typedef enum {
 /* 房間 / 大廳管理                                                     */
 /* ------------------------------------------------------------------ */
 
-/* 清空房間：phase=WAITING、所有 fd=-1、winner=-1、current=-1。 */
+/* 清空房間：phase=WAITING、所有 fd=-1、status=CONNECTED、
+ * winner=GL_GAME_CONTINUES、current=-1。 */
 void    gl_room_init(Room *room);
 
 /* 檢查暱稱是否合法：1~GL_NICK_MAX 字元且只含 [A-Za-z0-9_]。 */
@@ -164,7 +196,7 @@ GlError gl_room_add_player(Room *room, const char *nick, int fd, int *out_seat);
 void    gl_room_remove_player(Room *room, int seat);
 
 /* 開局：建立 52 張牌、洗牌、每人發 GL_HAND_SIZE 張、total=0、dir=DIR_CCW、
- * current=first_seat、phase=PLAYING、所有人 alive=1。
+ * current=first_seat、phase=PLAYING、所有人 alive=1、status=CONNECTED、sit_out_next=0。
  * num_players 不在 2~4 時回傳 -1，成功回傳 0。 */
 int     gl_start_game(Room *room, int first_seat);
 
@@ -220,14 +252,20 @@ void    gl_resolve_card(Room *room, int seat, Card c, const PlayAction *act,
 /* 完整出牌流程（Server 收到合法語法的 PLAY 後呼叫這一個即可）：
  *   驗證 -> 移出手牌放入棄牌堆 -> gl_resolve_card
  *   -> 若 total > 99：回溯 total、gl_eliminate(BUST)
- *   -> 未淘汰則補 1 張 -> 判定勝負 -> 推進 current
+ *   -> 未淘汰則補 1 張（離線者照常補牌）-> gl_check_winner -> 推進 current
+ *      （只跳過已淘汰座位，不跳過託管/離線座位）
  * 驗證失敗時回傳對應錯誤碼且 room 完全不變。 */
 GlError gl_play_card(Room *room, int seat, const PlayAction *act, PlayResult *res);
 
-/* 逾時代打的選牌規則（PROTOCOL.md §8.3）：依手牌順序找第一張安全牌，
+/* 代打的選牌規則（PROTOCOL.md §8.3，逾時/託管/離線共用）：依手牌順序找第一張安全牌，
  * 10/Q 用 sign=-1，5 的 target 為方向上下一位存活者。
  * 找到回傳 1；找不到則填入 index 0 的強制出牌並回傳 0。 */
 int     gl_choose_auto_play(const Room *room, int seat, PlayAction *out);
+
+/* 替 room->current 代打：gl_choose_auto_play + gl_play_card，
+ * 並設定 res->auto_played = 1、res->auto_reason = reason。
+ * 不改變玩家的連線狀態（逾時轉 AUTO_PLAY 請先呼叫 gl_mark_auto_play）。 */
+GlError gl_auto_play(Room *room, AutoReason reason, PlayResult *res);
 
 /* ------------------------------------------------------------------ */
 /* 輪轉、淘汰與勝負                                                    */
@@ -241,13 +279,50 @@ int     gl_next_alive(const Room *room, int from);
  * 不改變 current，也不判定勝負。 */
 void    gl_eliminate(Room *room, int seat, ElimReason reason);
 
-/* 牌局中斷線處理：connected=0、fd=-1；若仍存活則 gl_eliminate(DISCONNECT)，
- * 若他是 current 則推進到下一位存活者，並判定勝負。
- * 回傳 1 表示 current 改變（Server 需重置 30 秒倒數並廣播 STATE），否則 0。 */
-int     gl_player_disconnect(Room *room, int seat);
-
-/* alive_count == 1 時設定 phase=FINISHED、room->winner 並回傳勝者 seat；否則回傳 -1。 */
+/* 判定牌局是否結束（PROTOCOL.md §7.5）：
+ *   alive_count == 1            -> 回傳勝者 seat
+ *   存活者中已無 CONNECTED 玩家 -> 回傳 GL_NO_WINNER
+ *   其他                        -> 回傳 GL_GAME_CONTINUES
+ * 結束時設定 phase=FINISHED、room->winner，並對所有非 CONNECTED 玩家設 sit_out_next=1。 */
 int     gl_check_winner(Room *room);
+
+/* ------------------------------------------------------------------ */
+/* 連線狀態（PROTOCOL.md §7）                                          */
+/* ------------------------------------------------------------------ */
+
+/* CONNECTED 或 AUTO_PLAY（fd 仍開著、可接收廣播）回傳 1。 */
+int     gl_is_online(PlayerStatus st);
+
+/* 玩家離線：status 設為 PLAYER_DISCONNECTED 或 PLAYER_LEFT（其他值視為錯誤，回傳 -1），
+ * fd=-1、sit_out_next=1。不淘汰、不動手牌、不推進回合。
+ * 可用於已淘汰的觀戰者。已經是 DISCONNECTED/LEFT 時不變並回傳 0。
+ * 回傳 1 表示他正是存活中的 current —— Server 須立刻代打
+ * （gl_auto_play，reason 用 gl_auto_reason_for(status)），不等 30 秒倒數。
+ * Server 呼叫前自行 Close(fd)，呼叫後廣播 PSTATUS 並呼叫 gl_check_winner()。 */
+int     gl_player_leave(Room *room, int seat, PlayerStatus st);
+
+/* 回合逾時：CONNECTED -> AUTO_PLAY，sit_out_next=1。
+ * 回傳 1 表示狀態有改變（Server 須廣播 PSTATUS），否則 0。
+ * 之後 Server 呼叫 gl_check_winner()，未結束再 gl_auto_play(AUTO_REASON_TIMEOUT)。 */
+int     gl_mark_auto_play(Room *room, int seat);
+
+/* 收到 RESUME：AUTO_PLAY -> CONNECTED，sit_out_next=0。
+ * 回傳 1 表示狀態有改變（Server 須廣播 PSTATUS），其他狀態回傳 0（忽略、不回 ERROR）。 */
+int     gl_player_resume(Room *room, int seat);
+
+/* phase==PLAYING 且 current 的 status 不是 CONNECTED 時回傳 1：
+ * Server 不進 select()、直接代打。 */
+int     gl_should_auto_play_now(const Room *room);
+
+/* PLAYER_AUTO_PLAY -> AUTO_REASON_AUTO_PLAY、DISCONNECTED -> ..._DISCONNECTED、
+ * LEFT -> ..._LEFT；CONNECTED（逾時情境）-> AUTO_REASON_TIMEOUT。 */
+AutoReason gl_auto_reason_for(PlayerStatus st);
+
+/* 存活且 status==CONNECTED 的玩家數。 */
+int     gl_count_connected_alive(const Room *room);
+
+/* 可參與下一局發牌：status==CONNECTED 且 sit_out_next==0。 */
+int     gl_eligible_next_round(const Player *p);
 
 /* ------------------------------------------------------------------ */
 /* 字串輔助（協定格式化用，皆不含 '\n'）                               */
@@ -265,10 +340,22 @@ const char *gl_dir_str(Direction d);
 /* GlError -> PROTOCOL.md 的 ERROR code 字串，例如 "NOT_YOUR_TURN"。 */
 const char *gl_error_code(GlError e);
 
-/* ElimReason -> "BUST" / "DISCONNECT" */
+/* ElimReason -> "BUST" */
 const char *gl_elim_str(ElimReason r);
+
+/* PlayerStatus -> "CONNECTED" / "AUTO_PLAY" / "DISCONNECTED" / "LEFT"（PSTATUS 用） */
+const char *gl_status_str(PlayerStatus st);
+
+/* PlayerStatus -> 'C' / 'A' / 'D' / 'L'（status_mask 用） */
+char        gl_status_char(PlayerStatus st);
+
+/* AutoReason -> "TIMEOUT" / "AUTO_PLAY" / "DISCONNECTED" / "LEFT"（AUTO 用） */
+const char *gl_auto_reason_str(AutoReason r);
 
 /* 產生 STATE 的 alive_mask（例如 "1101"），buf 至少 GL_MAX_PLAYERS+1。 */
 void        gl_alive_mask(const Room *room, char *buf);
+
+/* 產生 STATE 的 status_mask（例如 "CALC"），buf 至少 GL_MAX_PLAYERS+1。 */
+void        gl_status_mask(const Room *room, char *buf);
 
 #endif /* GAME_LOGIC_H */
