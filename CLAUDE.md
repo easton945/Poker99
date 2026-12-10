@@ -17,5 +17,5 @@
 - **Parent Server**：`listenfd` 須設 `SO_REUSEADDR` 並設定 `Signal(SIGPIPE, SIG_IGN)`；用 `select()` 接收大廳連線與 `JOIN`，湊滿 4 人或 2~3 人房主輸入 `START` 後 `fork()` 出 Child Server。Parent 在 `fork()` 後必須立刻 `Close()` 該批玩家 `connfd`，並以 `SIGCHLD` + `waitpid(-1, &stat, WNOHANG)` 回收子程序。
 - **Child Server**：`fork()` 後立刻 `Close(listenfd)` 並設定 `Signal(SIGPIPE, SIG_IGN)`；用 `select()` 處理房內 2~4 名玩家與 30 秒回合倒數。
 - **Timer 實作規範**：禁止依賴 `select()` 修改後的 `timeval` 剩餘值；必須記錄回合結束的絕對時間戳 `turn_deadline = time(NULL) + 30`，每次進入 `select()` 前重算 `tv.tv_sec = turn_deadline - time(NULL)`（若結果 `< 0` 則設為 `0`；`tv.tv_usec = 0`，否則小寫 `select()` 會回傳 `EINVAL`），防止非當前回合玩家誤送輸入重置倒數。
-- **斷線與狀態機**：嚴格遵守 `SPEC.md` 與 `PROTOCOL.md` 定義的 `Ctrl+C`（送 `LEAVE`、標記離線並立即代打）與 `Ctrl+D`（Client 僅將 `STDIN_FILENO` 移出 `select()` 保持連線觀戰、Server 逾時轉 `AUTO_PLAY` 並支援 `RESUME`）規則。
+- **斷線與狀態機**：嚴格遵守 `SPEC.md` 與 `PROTOCOL.md` 定義的 `Ctrl+C`（送 `LEAVE`、標記離線並直接淘汰、不再代打）與 `Ctrl+D`（Client 僅將 `STDIN_FILENO` 移出 `select()` 保持連線觀戰、Server 逾時轉 `AUTO_PLAY` 並支援 `RESUME`）規則。
 - **模組分離**：純遊戲規則與牌堆邏輯放進 `game_logic.c`（不依賴 `unp.h`），方便獨立單元測試。

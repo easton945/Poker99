@@ -76,13 +76,19 @@ typedef enum {
     ROOM_FINISHED = 2   /* 已分出勝負                */
 } RoomPhase;
 
-/* 淘汰原因，對應 PROTOCOL.md 的 ELIM <reason>。離線不會淘汰，故只有 BUST。 */
+/* 淘汰原因，對應 PROTOCOL.md 的 ELIM <seat> <reason>。
+ * 爆點（BUST）以外，永久離線（LEFT / DISCONNECTED）也視為淘汰。 */
 typedef enum {
-    ELIM_NONE       = 0,
-    ELIM_BUST       = 1
+    ELIM_NONE         = 0,
+    ELIM_BUST         = 1,  /* "BUST"：出牌後總點數 > 99 */
+    ELIM_LEFT         = 2,  /* "LEFT"：Ctrl+C 送出 LEAVE */
+    ELIM_DISCONNECTED = 3   /* "DISCONNECTED"：TCP 斷線（read()=0 / 錯誤 / EPIPE） */
 } ElimReason;
 
-/* 玩家連線狀態（PROTOCOL.md §1.4 / §7.2），與 alive（是否爆點）互相獨立。
+/* 玩家連線狀態（PROTOCOL.md §1.4 / §7.2）。
+ * 「託管」與「永久離線」徹底分開：
+ *   - AUTO_PLAY：TCP 仍連線（逾時或 Ctrl+D），保留座位、輪到時立即代打。
+ *   - LEFT / DISCONNECTED：永久退出，牌局中存活的玩家會被直接淘汰、不再代打。
  *
  *            回合逾時                RESUME
  * CONNECTED ───────────▶ AUTO_PLAY ─────────▶ CONNECTED
@@ -93,16 +99,15 @@ typedef enum {
 typedef enum {
     PLAYER_CONNECTED    = 0,    /* 'C' 正常連線、可輸入；輪到時等 30 秒 */
     PLAYER_AUTO_PLAY    = 1,    /* 'A' 連線中但託管（逾時過一次或 Ctrl+D）；輪到時立即代打 */
-    PLAYER_DISCONNECTED = 2,    /* 'D' 連線異常中斷（未送 LEAVE）；fd 已關閉，輪到時立即代打 */
-    PLAYER_LEFT         = 3     /* 'L' 主動 LEAVE（Ctrl+C）；fd 已關閉，輪到時立即代打 */
+    PLAYER_DISCONNECTED = 2,    /* 'D' 連線異常中斷（未送 LEAVE）；fd 已關閉，牌局中即淘汰 */
+    PLAYER_LEFT         = 3     /* 'L' 主動 LEAVE（Ctrl+C）；fd 已關閉，牌局中即淘汰 */
 } PlayerStatus;
 
-/* 代打原因，對應 PROTOCOL.md 的 AUTO <seat> <reason> */
+/* 代打原因，對應 PROTOCOL.md 的 AUTO <seat> <reason>。
+ * 只有仍連線的玩家會被代打；離線者直接淘汰，沒有對應的代打原因。 */
 typedef enum {
     AUTO_REASON_TIMEOUT      = 0,   /* "TIMEOUT"：CONNECTED 玩家逾時 */
-    AUTO_REASON_AUTO_PLAY    = 1,   /* "AUTO_PLAY"：輪到託管玩家 */
-    AUTO_REASON_DISCONNECTED = 2,   /* "DISCONNECTED" */
-    AUTO_REASON_LEFT         = 3    /* "LEFT" */
+    AUTO_REASON_AUTO_PLAY    = 1    /* "AUTO_PLAY"：輪到託管玩家 */
 } AutoReason;
 
 typedef struct {
@@ -110,7 +115,7 @@ typedef struct {
     int          fd;            /* 本模組不使用；供 Server 綁定連線。DISCONNECTED/LEFT 後為 -1 */
     Card         hand[GL_HAND_SIZE];
     int          hand_count;
-    int          alive;         /* 1 = 仍在牌局中；0 = 已爆點淘汰（可能仍在觀戰） */
+    int          alive;         /* 1 = 仍在牌局中；0 = 已淘汰（爆點者可能仍在觀戰；離線者已不在） */
     ElimReason   elim_reason;
     PlayerStatus status;        /* 連線狀態，見上方狀態機 */
     int          sit_out_next;  /* 1 = 不參與下一局發牌（進入 AUTO_PLAY / 離線時設為 1，
@@ -156,7 +161,7 @@ typedef struct {
     int       reshuffled;    /* 1 = 補牌時棄牌堆重洗回牌堆 */
     int       dir_changed;   /* 1 = 打出 4 */
     int       next_seat;     /* 下一位出牌者；遊戲結束時為 -1 */
-    int       game_over;     /* 1 = 牌局結束（只剩一人存活，或存活者中已無 CONNECTED） */
+    int       game_over;     /* 1 = 牌局結束（只剩一人存活，或存活者全部託管） */
     int       winner;        /* 勝者 seat；無勝者為 GL_NO_WINNER；未結束為 GL_GAME_CONTINUES */
 } PlayResult;
 
@@ -252,12 +257,12 @@ void    gl_resolve_card(Room *room, int seat, Card c, const PlayAction *act,
 /* 完整出牌流程（Server 收到合法語法的 PLAY 後呼叫這一個即可）：
  *   驗證 -> 移出手牌放入棄牌堆 -> gl_resolve_card
  *   -> 若 total > 99：回溯 total、gl_eliminate(BUST)
- *   -> 未淘汰則補 1 張（離線者照常補牌）-> gl_check_winner -> 推進 current
- *      （只跳過已淘汰座位，不跳過託管/離線座位）
+ *   -> 未淘汰則補 1 張（託管者照常補牌）-> gl_check_winner -> 推進 current
+ *      （只跳過已淘汰座位，不跳過託管座位；離線者已淘汰）
  * 驗證失敗時回傳對應錯誤碼且 room 完全不變。 */
 GlError gl_play_card(Room *room, int seat, const PlayAction *act, PlayResult *res);
 
-/* 代打的選牌規則（PROTOCOL.md §8.3，逾時/託管/離線共用）：依手牌順序找第一張安全牌，
+/* 代打的選牌規則（PROTOCOL.md §8.3，逾時與託管共用）：依手牌順序找第一張安全牌，
  * 10/Q 用 sign=-1，5 的 target 為方向上下一位存活者。
  * 找到回傳 1；找不到則填入 index 0 的強制出牌並回傳 0。 */
 int     gl_choose_auto_play(const Room *room, int seat, PlayAction *out);
@@ -280,8 +285,9 @@ int     gl_next_alive(const Room *room, int from);
 void    gl_eliminate(Room *room, int seat, ElimReason reason);
 
 /* 判定牌局是否結束（PROTOCOL.md §7.5）：
- *   alive_count == 1            -> 回傳勝者 seat
- *   存活者中已無 CONNECTED 玩家 -> 回傳 GL_NO_WINNER
+ *   alive_count == 1            -> 回傳勝者 seat（不論他是 CONNECTED 或 AUTO_PLAY）
+ *   alive_count == 0            -> 回傳 GL_NO_WINNER
+ *   存活者（≥2 人）全部 AUTO_PLAY -> 回傳 GL_NO_WINNER（避免代打互打的無限迴圈）
  *   其他                        -> 回傳 GL_GAME_CONTINUES
  * 結束時設定 phase=FINISHED、room->winner，並對所有非 CONNECTED 玩家設 sit_out_next=1。 */
 int     gl_check_winner(Room *room);
@@ -293,12 +299,15 @@ int     gl_check_winner(Room *room);
 /* CONNECTED 或 AUTO_PLAY（fd 仍開著、可接收廣播）回傳 1。 */
 int     gl_is_online(PlayerStatus st);
 
-/* 玩家離線：status 設為 PLAYER_DISCONNECTED 或 PLAYER_LEFT（其他值視為錯誤，回傳 -1），
- * fd=-1、sit_out_next=1。不淘汰、不動手牌、不推進回合。
- * 可用於已淘汰的觀戰者。已經是 DISCONNECTED/LEFT 時不變並回傳 0。
- * 回傳 1 表示他正是存活中的 current —— Server 須立刻代打
- * （gl_auto_play，reason 用 gl_auto_reason_for(status)），不等 30 秒倒數。
- * Server 呼叫前自行 Close(fd)，呼叫後廣播 PSTATUS 並呼叫 gl_check_winner()。 */
+/* 玩家永久離線：status 設為 PLAYER_DISCONNECTED 或 PLAYER_LEFT（其他值視為錯誤，回傳 -1），
+ * fd=-1、sit_out_next=1。已經是 DISCONNECTED/LEFT 時不變並回傳 0。
+ * 牌局進行中且該玩家仍存活時：
+ *   - 直接淘汰（gl_eliminate，reason = ELIM_LEFT / ELIM_DISCONNECTED），手牌進棄牌堆，不再代打；
+ *   - 若他正是 current，回合順移給「目前方向上的下一位存活者」（總點數、方向不變）；
+ *   - 立即呼叫 gl_check_winner()：只剩 1 人存活時牌局當場結束、該人獲勝。
+ *   回傳 1（Server 須依序廣播 PSTATUS、ELIM <seat> <reason>，再 GAMEOVER 或 STATE）。
+ * 已淘汰的觀戰者、或不在牌局中（大廳 / 已結算）：只改狀態，回傳 0（Server 只廣播 PSTATUS）。
+ * Server 呼叫前自行 Close(fd)。 */
 int     gl_player_leave(Room *room, int seat, PlayerStatus st);
 
 /* 回合逾時：CONNECTED -> AUTO_PLAY，sit_out_next=1。
@@ -310,12 +319,11 @@ int     gl_mark_auto_play(Room *room, int seat);
  * 回傳 1 表示狀態有改變（Server 須廣播 PSTATUS），其他狀態回傳 0（忽略、不回 ERROR）。 */
 int     gl_player_resume(Room *room, int seat);
 
-/* phase==PLAYING 且 current 的 status 不是 CONNECTED 時回傳 1：
- * Server 不進 select()、直接代打。 */
+/* phase==PLAYING 且 current 為 AUTO_PLAY 時回傳 1：Server 不進 select()、直接代打。
+ * （LEFT / DISCONNECTED 的玩家在牌局中已被淘汰，不會是 current。） */
 int     gl_should_auto_play_now(const Room *room);
 
-/* PLAYER_AUTO_PLAY -> AUTO_REASON_AUTO_PLAY、DISCONNECTED -> ..._DISCONNECTED、
- * LEFT -> ..._LEFT；CONNECTED（逾時情境）-> AUTO_REASON_TIMEOUT。 */
+/* PLAYER_AUTO_PLAY -> AUTO_REASON_AUTO_PLAY；其他（逾時情境）-> AUTO_REASON_TIMEOUT。 */
 AutoReason gl_auto_reason_for(PlayerStatus st);
 
 /* 存活且 status==CONNECTED 的玩家數。 */
@@ -340,7 +348,7 @@ const char *gl_dir_str(Direction d);
 /* GlError -> PROTOCOL.md 的 ERROR code 字串，例如 "NOT_YOUR_TURN"。 */
 const char *gl_error_code(GlError e);
 
-/* ElimReason -> "BUST" */
+/* ElimReason -> "BUST" / "LEFT" / "DISCONNECTED"（ELIM 用） */
 const char *gl_elim_str(ElimReason r);
 
 /* PlayerStatus -> "CONNECTED" / "AUTO_PLAY" / "DISCONNECTED" / "LEFT"（PSTATUS 用） */
@@ -349,7 +357,7 @@ const char *gl_status_str(PlayerStatus st);
 /* PlayerStatus -> 'C' / 'A' / 'D' / 'L'（status_mask 用） */
 char        gl_status_char(PlayerStatus st);
 
-/* AutoReason -> "TIMEOUT" / "AUTO_PLAY" / "DISCONNECTED" / "LEFT"（AUTO 用） */
+/* AutoReason -> "TIMEOUT" / "AUTO_PLAY"（AUTO 用） */
 const char *gl_auto_reason_str(AutoReason r);
 
 /* 產生 STATE 的 alive_mask（例如 "1101"），buf 至少 GL_MAX_PLAYERS+1。 */

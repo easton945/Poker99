@@ -212,19 +212,41 @@ child_send_error(int s, const char *code)
     child_sendf(s, "ERROR %s %s\n", code, err_text(code));
 }
 
-/* 關閉 fd、轉為 LEFT / DISCONNECTED、廣播 PSTATUS。
- * 若他正好是當前出牌者，主迴圈下一圈會依 gl_should_auto_play_now() 立即代打。 */
+static void child_send_gameover(void);
+static void child_begin_turn(void);
+static void child_broadcast_state(void);
+
+/* 關閉 fd、轉為 LEFT / DISCONNECTED（永久離線）並廣播 PSTATUS。
+ * 牌局中仍存活的玩家會被 gl_player_leave() 直接淘汰（不再代打），接著廣播
+ * ELIM <seat> LEFT|DISCONNECTED；只剩 1 人存活時立即 GAMEOVER，否則廣播新的
+ * STATE（若離線者正是當前出牌者，回合已順移給下一位存活者並重設倒數）。
+ * 只能在一輪廣播結束後呼叫（child_settle / 讀取處理），不可在廣播迴圈內呼叫。 */
 static void
 child_close_seat(int s, PlayerStatus st)
 {
+    int was_current, eliminated;
+
     if (!seat_online(s))
         return;
     Close(room.players[s].fd);
-    gl_player_leave(&room, s, st);
+    was_current = (room.phase == ROOM_PLAYING && room.current == s);
+    eliminated = gl_player_leave(&room, s, st) == 1;
     pending_dc[s] = 0;
-    fprintf(stderr, "[room %ld] seat %d (%s) -> %s\n",
-            (long)getpid(), s + 1, room.players[s].nick, gl_status_str(st));
+    fprintf(stderr, "[room %ld] seat %d (%s) -> %s%s\n",
+            (long)getpid(), s + 1, room.players[s].nick, gl_status_str(st),
+            eliminated ? " (eliminated)" : "");
     child_broadcastf("PSTATUS %d %s\n", s + 1, gl_status_str(st));
+    if (!eliminated || gameover_sent)
+        return;
+
+    child_broadcastf("ELIM %d %s\n", s + 1, gl_elim_str(room.players[s].elim_reason));
+    if (room.phase == ROOM_FINISHED) {
+        child_send_gameover();
+    } else {
+        if (was_current)
+            child_begin_turn();
+        child_broadcast_state();
+    }
 }
 
 static void
@@ -383,7 +405,7 @@ child_timeout(void)
     if (!gameover_sent && room.phase == ROOM_PLAYING && room.current == s &&
         room.players[s].status == PLAYER_AUTO_PLAY)
         child_do_auto(AUTO_REASON_TIMEOUT);
-    /* 若他在 PSTATUS 廣播時已斷線，主迴圈會以 DISCONNECTED 代打 */
+    /* 若他在 PSTATUS 廣播時已斷線，child_settle() 已將他淘汰並把回合交給下一位 */
 }
 
 static void
@@ -515,7 +537,7 @@ child_run(void)
         child_process_lines(s);
 
     for ( ; ; ) {
-        /* 1. 當前玩家不是 CONNECTED：不進 select()，直接代打（可能連續多人） */
+        /* 1. 當前玩家為 AUTO_PLAY（託管）：不進 select()，直接代打（可能連續多人） */
         while (!gameover_sent && gl_should_auto_play_now(&room))
             child_do_auto(gl_auto_reason_for(room.players[room.current].status));
         if (gameover_sent || room.phase != ROOM_PLAYING)

@@ -7,7 +7,9 @@ test_client.py -- Online 99 client 端對端測試（Group 24）
 
 測試項目：
   1. normal_game   兩人正常對戰到 GAMEOVER；非自己回合的 PLAY 在本地被攔截
-  2. ctrl_c        大廳 Ctrl+C 離開；牌局中 Ctrl+C 送出 LEAVE（對手看到 LEFT）並正常結束
+  2. ctrl_c        大廳 Ctrl+C 離開；牌局中 Ctrl+C 送出 LEAVE（對手看到 LEFT、淘汰）並正常結束，
+                   2 人局的對手立即獲勝
+  2b. three_players_two_leave  三人局兩人先後 Ctrl+C（含當前出牌者）→ 第三人立即獲勝
   3. ctrl_d        牌局中 Ctrl+D：進入純觀戰、30 秒後被代打、仍看到結算畫面後才結束
   4. resume        逾時轉託管後，非自己回合也能輸入 RESUME 解除託管（約 30 秒）
 
@@ -259,21 +261,53 @@ def test_ctrl_c():
         seats = start_game([a, b])
         b.expect(r"等待 \[1\] alice 出牌", others=[a])
 
-        # 牌局中 Ctrl+C：bob 送出 LEAVE → Server 標記 LEFT（不是 DISCONNECTED）
+        # 牌局中 Ctrl+C：bob 送出 LEAVE → Server 標記 LEFT（不是 DISCONNECTED）並淘汰
         b.send("\x03")
         b.expect(r"收到 Ctrl\+C，已離開遊戲", others=[a])
         code = b.wait_exit()
         assert code == 0, code
-        mark = a.pos
         a.expect(r"\[2\] bob 狀態變更為：離線\(離開\)", others=[])
-        a.pos = mark      # 讓下面的 play_until_over 看得到原本的「輪到你了」
-        assert "離線(斷線)" not in a.text, "應為 LEFT（有送 LEAVE），而非 DISCONNECTED"
-
-        # alice 繼續打到結束（bob 由 Server 立即代打）
-        play_until_over([a], [1], limit=60)
-        assert "bob 已離開，由伺服器代打" in a.text or "爆點淘汰" in a.text, a.text[-1500:]
+        a.expect(r"\[2\] bob 已離開牌局，判定淘汰", others=[])
+        # 2 人局只剩 alice → 立即獲勝，不經任何代打
+        a.expect(r"牌局結束.*勝利者：\[1\] alice", others=[])
         code = a.wait_exit(); assert code == 0, ("alice exit", code, a.text[-800:])
-        print("  ctrl_c: 大廳與牌局中 Ctrl+C 皆送出 LEAVE 並 exit 0")
+        assert "離線(斷線)" not in a.text, "應為 LEFT（有送 LEAVE），而非 DISCONNECTED"
+        assert "由伺服器代打" not in a.text, "離線者不應再被代打"
+        print("  ctrl_c: 大廳與牌局中 Ctrl+C 皆送出 LEAVE 並 exit 0；對手立即獲勝")
+    finally:
+        a.kill(); b.kill(); c.kill(); srv.stop()
+
+
+def test_three_players_two_leave():
+    """三人局：輪到的 alice 與下一位 bob 先後 Ctrl+C → carol 立即獲勝。"""
+    srv = Server()
+    a = Term("alice", srv.port)
+    b = Term("bob", srv.port)
+    c = Term("carol", srv.port)
+    try:
+        join(a, "alice")
+        join(b, "bob", others=[a])
+        join(c, "carol", others=[a, b])
+        start_game([a, b, c])
+        a.expect(r">>> 輪到你了", others=[b, c])
+        c.expect(r"等待 \[1\] alice 出牌", others=[a, b])
+
+        # 正在輪到的 alice 離開：淘汰、不代打，回合直接順移給 bob（並重新倒數）
+        a.send("\x03")
+        assert a.wait_exit() == 0
+        b.expect(r"\[1\] alice 已離開牌局，判定淘汰", others=[c])
+        b.expect(r"輪到：\[2\] bob（你）（剩 30 秒）.*?>>> 輪到你了", others=[c])
+        c.expect(r"\[1\] alice\s+淘汰\s+離線\(離開\)", others=[b])
+
+        # bob 也離開 → 只剩 carol，立即 GAMEOVER 3 carol
+        b.send("\x03")
+        assert b.wait_exit() == 0
+        c.expect(r"\[2\] bob 已離開牌局，判定淘汰", others=[])
+        c.expect(r"牌局結束.*勝利者：\[3\] carol  —— 恭喜你獲勝！", others=[])
+        assert c.wait_exit() == 0
+        assert "由伺服器代打" not in c.text, "離線者不應被代打"
+        assert "無勝者" not in c.text
+        print("  three_players_two_leave: 兩人 Ctrl+C 後第三人立即獲勝")
     finally:
         a.kill(); b.kill(); c.kill(); srv.stop()
 
@@ -345,6 +379,7 @@ def test_resume():
 TESTS = {
     "normal_game": test_normal_game,
     "ctrl_c": test_ctrl_c,
+    "three_players_two_leave": test_three_players_two_leave,
     "ctrl_d": test_ctrl_d,
     "resume": test_resume,
 }

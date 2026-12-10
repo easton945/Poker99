@@ -438,8 +438,6 @@ handle_server_line(char *line)
             return;
         if (strcmp(why, "TIMEOUT") == 0)           why = "30 秒逾時";
         else if (strcmp(why, "AUTO_PLAY") == 0)    why = "託管中";
-        else if (strcmp(why, "DISCONNECTED") == 0) why = "已斷線";
-        else if (strcmp(why, "LEFT") == 0)         why = "已離開";
         say("\n* [%d] %s %s，由伺服器代打\n", a, seat_name(a), why);
 
     } else if (strcmp(tok[0], "PSTATUS") == 0 && nt >= 3) {
@@ -465,8 +463,13 @@ handle_server_line(char *line)
         if (parse_int(tok[1], &a) < 0 || a < 1 || a > g.n)
             return;
         g.alive[a] = 0;
-        say("\n* [%d] %s 爆點淘汰！%s\n", a, seat_name(a),
-            a == g.my_seat ? "（你已淘汰，轉為觀戰）" : "");
+        if (nt >= 3 && strcmp(tok[2], "LEFT") == 0)
+            say("\n* [%d] %s 已離開牌局，判定淘汰（不再代打）\n", a, seat_name(a));
+        else if (nt >= 3 && strcmp(tok[2], "DISCONNECTED") == 0)
+            say("\n* [%d] %s 斷線，判定淘汰（不再代打）\n", a, seat_name(a));
+        else
+            say("\n* [%d] %s 爆點淘汰！%s\n", a, seat_name(a),
+                a == g.my_seat ? "（你已淘汰，轉為觀戰）" : "");
 
     } else if (strcmp(tok[0], "GAMEOVER") == 0 && nt >= 3) {
         if (parse_int(tok[1], &a) < 0)
@@ -474,7 +477,7 @@ handle_server_line(char *line)
         g.phase = PH_OVER;
         say("\n################ 牌局結束 ################\n");
         if (a == 0)
-            say("  無勝者（存活玩家皆已託管或離線）\n");
+            say("  無勝者（存活玩家皆已託管）\n");
         else
             say("  勝利者：[%d] %s%s\n", a, tok[2],
                 a == g.my_seat ? "  —— 恭喜你獲勝！" : "");

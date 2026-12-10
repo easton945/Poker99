@@ -226,11 +226,13 @@ static void test_card_strings(void)
     assert(strcmp(gl_error_code(GL_ERR_NOT_YOUR_TURN), "NOT_YOUR_TURN") == 0);
     assert(strcmp(gl_error_code(GL_ERR_MISSING_ARG), "MISSING_ARG") == 0);
     assert(strcmp(gl_elim_str(ELIM_BUST), "BUST") == 0);
+    assert(strcmp(gl_elim_str(ELIM_LEFT), "LEFT") == 0);
+    assert(strcmp(gl_elim_str(ELIM_DISCONNECTED), "DISCONNECTED") == 0);
     assert(strcmp(gl_status_str(PLAYER_AUTO_PLAY), "AUTO_PLAY") == 0);
     assert(strcmp(gl_status_str(PLAYER_DISCONNECTED), "DISCONNECTED") == 0);
     assert(gl_status_char(PLAYER_LEFT) == 'L');
     assert(strcmp(gl_auto_reason_str(AUTO_REASON_TIMEOUT), "TIMEOUT") == 0);
-    assert(strcmp(gl_auto_reason_str(AUTO_REASON_LEFT), "LEFT") == 0);
+    assert(strcmp(gl_auto_reason_str(AUTO_REASON_AUTO_PLAY), "AUTO_PLAY") == 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -389,11 +391,14 @@ static void test_card_5_target(void)
     assert(res.target == 3 && res.next_seat == 3 && room.current == 3);
     assert(room.total == 30 && res.total_after == 30 && room.dir == DIR_CCW);
 
-    /* 可指定離線（未爆點）的玩家 */
-    assert(gl_player_leave(&room, 2, PLAYER_LEFT) == 0);
+    /* 離線者已被淘汰，不可再被指定 */
+    assert(gl_player_leave(&room, 2, PLAYER_LEFT) == 1);
     set_hand(&room, 3, "5D 7H 7S 7C 7D");
-    assert(play(&room, 3, "1 3", &res) == GL_OK);
-    assert(room.current == 2);
+    assert(play(&room, 3, "1 3", &res) == GL_ERR_BAD_TARGET);
+    /* 託管（仍連線）的玩家可以被指定，且輪到他時立即代打 */
+    assert(gl_mark_auto_play(&room, 1) == 1);
+    assert(play(&room, 3, "1 2", &res) == GL_OK);
+    assert(room.current == 1);
     assert(gl_should_auto_play_now(&room));
 }
 
@@ -705,7 +710,7 @@ static void test_timeout_to_auto_play(void)
     assert(res.auto_reason == AUTO_REASON_AUTO_PLAY);
 
     /* 已離線者不會被 mark_auto_play 改回 AUTO_PLAY */
-    assert(gl_player_leave(&room, 0, PLAYER_LEFT) >= 0);
+    assert(gl_player_leave(&room, 0, PLAYER_LEFT) == 1);
     assert(gl_mark_auto_play(&room, 0) == 0);
     assert(room.players[0].status == PLAYER_LEFT);
 }
@@ -730,7 +735,7 @@ static void test_resume(void)
     assert(!gl_should_auto_play_now(&room));
 
     /* LEFT / DISCONNECTED 為終態，RESUME 無效 */
-    assert(gl_player_leave(&room, 1, PLAYER_DISCONNECTED) == 0);
+    assert(gl_player_leave(&room, 1, PLAYER_DISCONNECTED) == 1);
     assert(gl_player_resume(&room, 1) == 0);
     assert(room.players[1].status == PLAYER_DISCONNECTED);
 }
@@ -738,8 +743,8 @@ static void test_resume(void)
 static void test_player_leave(void)
 {
     Room room;
-    PlayResult res;
     char mask[GL_MAX_PLAYERS + 1];
+    int  discard_before;
 
     setup_game(&room, 4);
 
@@ -748,114 +753,144 @@ static void test_player_leave(void)
     assert(gl_player_leave(&room, 1, PLAYER_CONNECTED) == -1);
     assert(gl_player_leave(&room, 9, PLAYER_LEFT) == -1);
 
-    /* 不是 current 的玩家離線：回傳 0，不淘汰、不動手牌 */
-    assert(gl_player_leave(&room, 2, PLAYER_DISCONNECTED) == 0);
+    /* 非 current 的存活玩家斷線：直接淘汰，手牌進棄牌堆，回合不動 */
+    discard_before = room.discard.count;
+    assert(gl_player_leave(&room, 2, PLAYER_DISCONNECTED) == 1);
     assert(room.players[2].status == PLAYER_DISCONNECTED);
     assert(room.players[2].fd == -1 && room.players[2].sit_out_next == 1);
-    assert(room.players[2].alive == 1 && room.players[2].hand_count == GL_HAND_SIZE);
-    assert(room.alive_count == 4);
+    assert(room.players[2].alive == 0 && room.players[2].hand_count == 0);
+    assert(room.players[2].elim_reason == ELIM_DISCONNECTED);
+    assert(room.discard.count == discard_before + GL_HAND_SIZE);
+    assert(room.alive_count == 3 && room.current == 0);
+    assert(room.phase == ROOM_PLAYING);
     assert(!gl_is_online(room.players[2].status));
+    assert_card_conservation(&room);
     /* 重複離線：不變 */
     assert(gl_player_leave(&room, 2, PLAYER_LEFT) == 0);
     assert(room.players[2].status == PLAYER_DISCONNECTED);
+    assert(room.alive_count == 3);
 
-    /* current 離線 → 回傳 1，須立即代打 */
-    set_hand(&room, 0, "2H 3H 6H 7H 8H");
+    /* current 送 LEAVE：淘汰、不代打，回合順移給下一位存活者（總點數、方向不變） */
+    room.total = 42;
     assert(gl_player_leave(&room, 0, PLAYER_LEFT) == 1);
-    assert(gl_should_auto_play_now(&room));
-    assert(gl_check_winner(&room) == GL_GAME_CONTINUES);
-    assert(gl_auto_play(&room, gl_auto_reason_for(PLAYER_LEFT), &res) == GL_OK);
-    assert(res.auto_reason == AUTO_REASON_LEFT);
-    assert(card_eq(res.card, C("2H")) && !res.busted && room.total == 2);
-    /* 離線者照常補牌 */
-    assert(room.players[0].hand_count == GL_HAND_SIZE);
-    /* 下一位不跳過離線/託管座位，只跳過淘汰座位 */
-    assert(room.current == 1);
+    assert(room.players[0].alive == 0 && room.players[0].elim_reason == ELIM_LEFT);
+    assert(room.current == 1 && room.total == 42 && room.dir == DIR_CCW);
+    assert(!gl_should_auto_play_now(&room));          /* seat1 是 CONNECTED，要等倒數 */
+    assert(room.phase == ROOM_PLAYING);
 
     gl_status_mask(&room, mask);
     assert(strcmp(mask, "LCDC") == 0);
-
-    /* 已淘汰的觀戰者離線：回傳 0，不影響輪轉 */
-    gl_eliminate(&room, 3, ELIM_BUST);
-    assert(gl_player_leave(&room, 3, PLAYER_LEFT) == 0);
-    assert(room.current == 1);
     gl_alive_mask(&room, mask);
-    assert(strcmp(mask, "1110") == 0);
+    assert(strcmp(mask, "0101") == 0);
+
+    /* 順時針時沿目前方向順移：seat3 為 current、方向 CW → 下一位是 seat2 */
+    setup_game(&room, 4);
+    room.dir = DIR_CW;
+    room.current = 3;
+    assert(gl_player_leave(&room, 3, PLAYER_LEFT) == 1);
+    assert(room.current == 2);
+
+    /* 已爆點淘汰的觀戰者離線：只改狀態，回傳 0，不影響輪轉 */
+    setup_game(&room, 4);
+    gl_eliminate(&room, 3, ELIM_BUST);
+    room.current = 1;
+    assert(gl_player_leave(&room, 3, PLAYER_LEFT) == 0);
+    assert(room.players[3].status == PLAYER_LEFT);
+    assert(room.players[3].elim_reason == ELIM_BUST);
+    assert(room.current == 1 && room.alive_count == 3);
+
+    /* 牌局結束後離線：只改狀態 */
+    setup_game(&room, 2);
+    gl_eliminate(&room, 1, ELIM_BUST);
+    assert(gl_check_winner(&room) == 0);
+    assert(gl_player_leave(&room, 0, PLAYER_LEFT) == 0);
+    assert(room.winner == 0 && room.players[0].alive == 1);
 }
 
 /* ------------------------------------------------------------------ */
-/* 結束條件：場上已無 CONNECTED 玩家                                   */
+/* 結束條件：離線即時判定勝負；全部託管則無勝者                        */
 /* ------------------------------------------------------------------ */
 
-static void test_last_connected_busts_no_winner(void)
+static void test_three_players_two_leave_last_wins(void)
+{
+    Room room;
+
+    /* 三人局：輪到 seat0 時 seat0 Ctrl+C → 回合交給 seat1；
+     * seat1 再 Ctrl+C → 只剩 seat2，立即獲勝（不經任何代打） */
+    setup_game(&room, 3);
+    assert(gl_player_leave(&room, 0, PLAYER_LEFT) == 1);
+    assert(room.phase == ROOM_PLAYING && room.current == 1);
+    assert(gl_player_leave(&room, 1, PLAYER_LEFT) == 1);
+    assert(room.phase == ROOM_FINISHED);
+    assert(room.winner == 2 && gl_check_winner(&room) == 2);
+    assert(room.alive_count == 1 && room.players[2].alive);
+    assert(!gl_should_auto_play_now(&room));
+    /* 離線者不參與下一局，勝者可以 */
+    assert(room.players[0].sit_out_next == 1 && room.players[1].sit_out_next == 1);
+    assert(gl_eligible_next_round(&room.players[2]));
+
+    /* 非 current 的兩人斷線也一樣 */
+    setup_game(&room, 3);
+    assert(gl_player_leave(&room, 1, PLAYER_DISCONNECTED) == 1);
+    assert(gl_player_leave(&room, 2, PLAYER_LEFT) == 1);
+    assert(room.phase == ROOM_FINISHED && room.winner == 0);
+}
+
+static void test_leave_survivor_wins_even_if_auto_play(void)
+{
+    Room room;
+
+    /* 2 人局：一人託管（仍連線）、另一人斷線 → 託管者是最後存活者，直接獲勝 */
+    setup_game(&room, 2);
+    assert(gl_mark_auto_play(&room, 1) == 1);
+    assert(gl_check_winner(&room) == GL_GAME_CONTINUES);
+    assert(gl_player_leave(&room, 0, PLAYER_DISCONNECTED) == 1);
+    assert(room.phase == ROOM_FINISHED && room.winner == 1);
+}
+
+static void test_bust_after_leave_gives_winner(void)
 {
     Room room;
     PlayResult res;
 
-    /* seat0 CONNECTED、seat1 AUTO_PLAY、seat2 LEFT；seat0 自爆 */
+    /* 回報的 bug：三人局 seat2 已 LEFT，seat0 自爆 → seat1 應獲勝（不是 GAMEOVER 0 NONE） */
+    setup_game(&room, 3);
+    assert(gl_player_leave(&room, 2, PLAYER_LEFT) == 1);
+    set_hand(&room, 0, "9H 7H 7S 7C 7D");
+    room.total = 95;
+    assert(play(&room, 0, "1", &res) == GL_OK);
+    assert(res.busted && res.game_over);
+    assert(res.winner == 1 && room.winner == 1);
+}
+
+static void test_all_auto_play_no_winner(void)
+{
+    Room room;
+    PlayResult res;
+
+    /* seat0 CONNECTED、seat1/seat2 AUTO_PLAY；seat0 自爆 → 剩兩名託管者 → 無勝者 */
     setup_game(&room, 3);
     assert(gl_mark_auto_play(&room, 1) == 1);
-    assert(gl_player_leave(&room, 2, PLAYER_LEFT) == 0);
-    assert(gl_count_connected_alive(&room) == 1);
+    assert(gl_mark_auto_play(&room, 2) == 1);
     assert(gl_check_winner(&room) == GL_GAME_CONTINUES);
 
     set_hand(&room, 0, "9H 7H 7S 7C 7D");
     room.total = 95;
     assert(play(&room, 0, "1", &res) == GL_OK);
-    assert(res.busted);
-    assert(room.alive_count == 2);
+    assert(res.busted && room.alive_count == 2);
     assert(gl_count_connected_alive(&room) == 0);
-    assert(res.game_over == 1);
+    assert(res.game_over == 1 && res.next_seat == -1);
     assert(res.winner == GL_NO_WINNER && room.winner == GL_NO_WINNER);
-    assert(res.next_seat == -1);
     assert(room.phase == ROOM_FINISHED);
-    assert(!gl_should_auto_play_now(&room));
     /* 結算時非 CONNECTED 者標記不參與下一局 */
-    assert(room.players[1].sit_out_next == 1);
-    assert(room.players[2].sit_out_next == 1);
+    assert(room.players[1].sit_out_next == 1 && room.players[2].sit_out_next == 1);
     assert(room.players[0].sit_out_next == 0);
-    assert(gl_check_winner(&room) == GL_NO_WINNER);
-}
 
-static void test_last_connected_leaves_no_winner(void)
-{
-    Room room;
-
-    /* 2 人局：一人託管，另一人斷線 → 無勝者 */
+    /* 最後一位 CONNECTED 逾時轉託管（另一人也託管）→ 無勝者 */
     setup_game(&room, 2);
     assert(gl_mark_auto_play(&room, 1) == 1);
-    assert(gl_check_winner(&room) == GL_GAME_CONTINUES);
-    room.current = 1;
-    assert(gl_player_leave(&room, 0, PLAYER_DISCONNECTED) == 0);
-    assert(gl_check_winner(&room) == GL_NO_WINNER);
-    assert(room.phase == ROOM_FINISHED);
-
-    /* 最後一位 CONNECTED 逾時轉託管 → 無勝者（Server 不再代打） */
-    setup_game(&room, 2);
-    assert(gl_player_leave(&room, 1, PLAYER_LEFT) == 0);
     assert(gl_mark_auto_play(&room, 0) == 1);
     assert(gl_check_winner(&room) == GL_NO_WINNER);
-}
-
-static void test_left_player_forced_bust_gives_winner(void)
-{
-    Room room;
-    PlayResult res;
-
-    /* PROTOCOL.md §9.1 結尾：carol 已淘汰，bob LEAVE 後被強制代打爆點 → alice 勝 */
-    setup_game(&room, 3);
-    gl_eliminate(&room, 2, ELIM_BUST);
-    room.current = 1;
-    room.total = 99;
-    room.dir = DIR_CW;
-    set_hand(&room, 1, "9S AD 3H 8H 7C");
-
-    assert(gl_player_leave(&room, 1, PLAYER_LEFT) == 1);
-    assert(gl_check_winner(&room) == GL_GAME_CONTINUES);   /* alice 仍 CONNECTED */
-    assert(gl_auto_play(&room, gl_auto_reason_for(room.players[1].status), &res) == GL_OK);
-    assert(res.auto_reason == AUTO_REASON_LEFT);
-    assert(card_eq(res.card, C("9S")) && res.busted && res.total_after == 99);
-    assert(res.game_over && res.winner == 0 && room.winner == 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -885,17 +920,32 @@ static void test_random_full_games(void)
             int cur = room.current;
 
             assert(cur >= 0 && cur < n && room.players[cur].alive);
+            /* 存活者一定仍連線：離線者都已被淘汰 */
+            for (i = 0; i < n; i++)
+                if (room.players[i].alive)
+                    assert(gl_is_online(room.players[i].status));
             /* 偶爾讓非 seat0 的玩家逾時託管 / 斷線，seat0 永遠 CONNECTED */
             if (cur != 0 && rand() % 20 == 0) {
-                if (rand() % 2)
+                if (rand() % 2) {
                     gl_mark_auto_play(&room, cur);
-                else
-                    gl_player_leave(&room, cur, PLAYER_DISCONNECTED);
-                /* Server 在狀態變更後先檢查結束條件，再代打 */
-                if (gl_check_winner(&room) != GL_GAME_CONTINUES) {
-                    assert(room.winner == GL_NO_WINNER);
-                    assert(gl_count_connected_alive(&room) == 0);
-                    break;
+                    /* Server 在狀態變更後先檢查結束條件，再代打 */
+                    if (gl_check_winner(&room) != GL_GAME_CONTINUES) {
+                        assert(room.winner == GL_NO_WINNER);
+                        assert(gl_count_connected_alive(&room) == 0);
+                        break;
+                    }
+                } else {
+                    /* 斷線 = 淘汰，回合順移；只剩 1 人時當場分出勝負 */
+                    assert(gl_player_leave(&room, cur, PLAYER_DISCONNECTED) == 1);
+                    assert(!room.players[cur].alive);
+                    assert_card_conservation(&room);
+                    if (room.phase == ROOM_FINISHED) {
+                        assert(room.alive_count == 1 && room.winner >= 0 &&
+                               room.players[room.winner].alive);
+                        break;
+                    }
+                    assert(room.current != cur && room.players[room.current].alive);
+                    continue;
                 }
             }
             if (gl_should_auto_play_now(&room)) {
@@ -952,9 +1002,10 @@ int main(void)
     RUN(test_resume);
     RUN(test_player_leave);
 
-    RUN(test_last_connected_busts_no_winner);
-    RUN(test_last_connected_leaves_no_winner);
-    RUN(test_left_player_forced_bust_gives_winner);
+    RUN(test_three_players_two_leave_last_wins);
+    RUN(test_leave_survivor_wins_even_if_auto_play);
+    RUN(test_bust_after_leave_gives_winner);
+    RUN(test_all_auto_play_no_winner);
 
     RUN(test_random_full_games);
 

@@ -446,7 +446,7 @@ GlError gl_play_card(Room *room, int seat, const PlayAction *act, PlayResult *re
         gl_eliminate(room, seat, ELIM_BUST);
         res->next_seat   = gl_next_alive(room, seat);
     } else {
-        /* 4. 補 1 張（離線者照常補牌） */
+        /* 4. 補 1 張（託管者照常補牌） */
         Card nc;
         if (gl_draw(room, &nc, &res->reshuffled) == 0)
             p->hand[p->hand_count++] = nc;
@@ -560,6 +560,7 @@ int gl_check_winner(Room *room)
             if (room->players[i].alive)
                 result = i;
     } else if (room->alive_count <= 0 || gl_count_connected_alive(room) == 0) {
+        /* 0 人存活，或 ≥2 名存活者全部託管（離線者已淘汰，不會留在這裡） */
         result = GL_NO_WINNER;
     }
 
@@ -597,7 +598,15 @@ int gl_player_leave(Room *room, int seat, PlayerStatus st)
     p->status       = st;
     p->fd           = -1;
     p->sit_out_next = 1;
-    return (room->phase == ROOM_PLAYING && p->alive && room->current == seat) ? 1 : 0;
+    if (room->phase != ROOM_PLAYING || !p->alive)
+        return 0;
+
+    /* 永久離線 = 淘汰：不保留座位、不再代打 */
+    gl_eliminate(room, seat, st == PLAYER_LEFT ? ELIM_LEFT : ELIM_DISCONNECTED);
+    if (room->current == seat)
+        room->current = gl_next_alive(room, seat);
+    gl_check_winner(room);      /* 只剩 1 人存活 → 立即結束、該人獲勝 */
+    return 1;
 }
 
 int gl_mark_auto_play(Room *room, int seat)
@@ -632,18 +641,13 @@ int gl_should_auto_play_now(const Room *room)
 {
     if (room->phase != ROOM_PLAYING || !valid_seat(room, room->current))
         return 0;
-    return room->players[room->current].status != PLAYER_CONNECTED;
+    return room->players[room->current].alive &&
+           room->players[room->current].status == PLAYER_AUTO_PLAY;
 }
 
 AutoReason gl_auto_reason_for(PlayerStatus st)
 {
-    switch (st) {
-    case PLAYER_AUTO_PLAY:    return AUTO_REASON_AUTO_PLAY;
-    case PLAYER_DISCONNECTED: return AUTO_REASON_DISCONNECTED;
-    case PLAYER_LEFT:         return AUTO_REASON_LEFT;
-    case PLAYER_CONNECTED:
-    default:                  return AUTO_REASON_TIMEOUT;
-    }
+    return st == PLAYER_AUTO_PLAY ? AUTO_REASON_AUTO_PLAY : AUTO_REASON_TIMEOUT;
 }
 
 int gl_count_connected_alive(const Room *room)
@@ -734,7 +738,13 @@ const char *gl_error_code(GlError e)
 
 const char *gl_elim_str(ElimReason r)
 {
-    return r == ELIM_BUST ? "BUST" : "NONE";
+    switch (r) {
+    case ELIM_BUST:         return "BUST";
+    case ELIM_LEFT:         return "LEFT";
+    case ELIM_DISCONNECTED: return "DISCONNECTED";
+    case ELIM_NONE:         break;
+    }
+    return "NONE";
 }
 
 const char *gl_status_str(PlayerStatus st)
@@ -764,8 +774,6 @@ const char *gl_auto_reason_str(AutoReason r)
     switch (r) {
     case AUTO_REASON_TIMEOUT:      return "TIMEOUT";
     case AUTO_REASON_AUTO_PLAY:    return "AUTO_PLAY";
-    case AUTO_REASON_DISCONNECTED: return "DISCONNECTED";
-    case AUTO_REASON_LEFT:         return "LEFT";
     }
     return "TIMEOUT";
 }
