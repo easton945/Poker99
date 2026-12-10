@@ -1,91 +1,25 @@
 include ../Make.defines
 
-PROGS =	tcpcli01 tcpcli04 tcpcli05 tcpcli06 \
-		tcpcli07 tcpcli08 tcpcli09 tcpcli10 \
-		tcpserv01 tcpserv02 tcpserv03 tcpserv04 \
-		tcpserv08 tcpserv09 tcpservselect01 tcpservpoll01 tsigpipe
+# 純規則模組另以嚴格 C99 旗標編譯（不依賴 unp.h，見 CLAUDE.md）
+STRICT_CFLAGS = -std=c99 -Wall -Wextra -pedantic -g -O2
 
-all:	${PROGS}
+# 網路程式（server / client）完成後加入 PROGS
+PROGS =
 
-tcpcli01:	tcpcli01.o
-		${CC} ${CFLAGS} -o $@ tcpcli01.o ${LIBS}
-ass1cli26:	ass1cli26.o
-		${CC} ${CFLAGS} -o $@ ass1cli26.o ${LIBS}
-ass2cli26:	ass2cli26.o
-		${CC} ${CFLAGS} -o $@ ass2cli26.o ${LIBS}
-testcli01:	testcli01.o
-		${CC} ${CFLAGS} -o $@ testcli01.o ${LIBS}
-ass4cli26:	ass4cli26.o 
-		${CC} ${CFLAGS} -o $@ ass4cli26.o ${LIBS}
-ass4serv26:	ass4serv26.o 
-		${CC} ${CFLAGS} -o $@ ass4serv26.o ${LIBS}
-ass5serv26:	ass5serv26.o sigchldwaitpid.o
-		${CC} ${CFLAGS} -o $@ ass5serv26.o sigchldwaitpid.o ${LIBS}
-ass6serv26:	ass6serv26.o
-		${CC} ${CFLAGS} -o $@ ass6serv26.o ${LIBS}
-ass6cli26:	ass6cli26.o
-		${CC} ${CFLAGS} -o $@ ass6cli26.o ${LIBS}
-ass5cli26:	ass5cli26.o 
-		${CC} ${CFLAGS} -o $@ ass5cli26.o ${LIBS}
-ass5cli26_test:	ass5cli26_test.o 
-		${CC} ${CFLAGS} -o $@ ass5cli26_test.o ${LIBS}
-113550035_ass5:	ass5serv26.o sigchldwaitpid.o
-		${CC} ${CFLAGS} -o $@ ass5serv26.o sigchldwaitpid.o ${LIBS}
-113550035_ass6:	ass6serv26.o
-		${CC} ${CFLAGS} -o $@ ass6serv26.o ${LIBS}
-tcpcli04:	tcpcli04.o
-		${CC} ${CFLAGS} -o $@ tcpcli04.o ${LIBS}
+all:	game_logic.o test_logic ${PROGS}
 
-tcpcli05:	tcpcli05.o
-		${CC} ${CFLAGS} -o $@ tcpcli05.o ${LIBS}
+# 供日後 server / client 連結用：以 Make.defines 的 CFLAGS 編譯
+game_logic.o:	game_logic.c game_logic.h
+		${CC} ${CFLAGS} -c -o $@ game_logic.c
 
-tcpcli06:	tcpcli06.o
-		${CC} ${CFLAGS} -o $@ tcpcli06.o ${LIBS}
+# 單元測試：直接由原始碼以嚴格旗標編譯，不重用上面的 .o
+test_logic:	test_logic.c game_logic.c game_logic.h
+		${CC} ${STRICT_CFLAGS} -o $@ test_logic.c game_logic.c
 
-tcpcli07:	tcpcli07.o
-		${CC} ${CFLAGS} -o $@ tcpcli07.o ${LIBS}
-
-tcpcli08:	tcpcli08.o str_cli08.o
-		${CC} ${CFLAGS} -o $@ tcpcli08.o str_cli08.o ${LIBS}
-
-tcpcli09:	tcpcli09.o str_cli09.o
-		${CC} ${CFLAGS} -o $@ tcpcli09.o str_cli09.o ${LIBS}
-
-tcpcli10:	tcpcli10.o
-		${CC} ${CFLAGS} -o $@ tcpcli10.o ${LIBS}
-
-tcpcli11:	tcpcli11.o str_cli11.o
-		${CC} ${CFLAGS} -o $@ tcpcli11.o str_cli11.o ${LIBS}
-
-tcpserv01:	tcpserv01.o
-		${CC} ${CFLAGS} -o $@ tcpserv01.o ${LIBS}
-
-tcpserv02:	tcpserv02.o sigchldwait.o
-		${CC} ${CFLAGS} -o $@ tcpserv02.o sigchldwait.o ${LIBS}
-
-tcpserv03:	tcpserv03.o sigchldwait.o
-		${CC} ${CFLAGS} -o $@ tcpserv03.o sigchldwait.o ${LIBS}
-
-tcpserv04:	tcpserv04.o sigchldwaitpid.o
-		${CC} ${CFLAGS} -o $@ tcpserv04.o sigchldwaitpid.o ${LIBS}
-
-
-tcpserv08:	tcpserv08.o str_echo08.o sigchldwaitpid.o
-		${CC} ${CFLAGS} -o $@ tcpserv08.o str_echo08.o sigchldwaitpid.o \
-			${LIBS}
-
-tcpserv09:	tcpserv09.o str_echo09.o sigchldwaitpid.o
-		${CC} ${CFLAGS} -o $@ tcpserv09.o str_echo09.o sigchldwaitpid.o \
-			${LIBS}
-
-tcpservselect01:	tcpservselect01.o
-		${CC} ${CFLAGS} -o $@ tcpservselect01.o ${LIBS}
-
-tcpservpoll01:	tcpservpoll01.o
-		${CC} ${CFLAGS} -o $@ tcpservpoll01.o ${LIBS}
-
-tsigpipe:	tsigpipe.o
-		${CC} ${CFLAGS} -o $@ tsigpipe.o ${LIBS}
+test:	test_logic
+		./test_logic
 
 clean:
-		rm -f ${PROGS} ${CLEANFILES}
+		rm -f ${PROGS} test_logic ${CLEANFILES}
+
+.PHONY:	all test clean
