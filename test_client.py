@@ -160,6 +160,7 @@ def start_game(terms):
 
 HAND_RX = re.compile(r"你的手牌：(.*?)\n")
 CARD_RX = re.compile(r"(\d)\) (\w+)\(")
+TURN_RX = re.compile(r"你的手牌：([^\n]*)\n(?:(?!你的手牌：).)*?>>> 輪到你了", re.S)
 
 
 def choose_move(hand_line, my_seat, n):
@@ -184,7 +185,8 @@ def play_until_over(players, seats, watchers=(), limit=120.0):
         for t in everyone:
             t.pump(0.02)
         for t, seat in zip(players, seats):
-            m = re.compile(r"你的手牌：(.*?)\n.*?>>> 輪到你了", re.S).search(t.text, t.pos)
+            # 取與「輪到你了」同一個畫面的手牌（client 會整頁重畫，不可配到較舊畫面的手牌）
+            m = TURN_RX.search(t.text, t.pos)
             if m:
                 t.pos = m.end()
                 t.send(choose_move(m.group(1), seat, n) + "\n")

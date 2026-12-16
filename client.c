@@ -11,6 +11,8 @@
  *   - Ctrl+C（SIGINT）：handler 只設旗標；主迴圈送出 LEAVE、關閉 sockfd 後結束。
  *   - Ctrl+D（stdin EOF）：牌局中只把 STDIN_FILENO 移出 select()，繼續觀戰；
  *     大廳中（尚未 GAMESTART）視同 Ctrl+C（PROTOCOL.md §3.2）。
+ *   - 畫面：狀態改變時以 ANSI 清除整個畫面後重畫（最近事件 + 盤面 + 提示），
+ *     不保留舊盤面；倒數期間 select() 每秒逾時一次，只就地改寫倒數那一列。
  *
  * 用法：./client <server_ip> [port]     （預設 SERV_PORT）
  */
@@ -21,6 +23,11 @@
 
 #define MAX_TOKENS      16
 #define MAX_HAND        8       /* 協定說「以實際欄位數為準」，多留空間 */
+#define LOG_LINES       8       /* 畫面下方保留的最近事件行數 */
+#define LOG_WIDTH       256
+
+/* ANSI 控制碼：清除整個畫面與捲動緩衝區、游標回左上角 */
+#define ANSI_CLEAR      "\033[H\033[2J\033[3J"
 
 typedef enum {
     PH_NICK = 0,    /* 尚未 JOIN 成功：鍵盤輸入視為暱稱 */
@@ -52,11 +59,25 @@ static struct {
     int     alive[GL_MAX_PLAYERS + 1];
     char    status[GL_MAX_PLAYERS + 1];     /* 'C' / 'A' / 'D' / 'L' */
     int     time_left;
+    int     play_pending;                   /* 已送 PLAY、尚未收到下一個 STATE */
+    int     winner;                         /* GAMEOVER：0 = 無勝者 */
+    char    winner_nick[GL_NICK_MAX + 1];
 } g;
 
 static volatile sig_atomic_t got_sigint = 0;
 static int  sockfd = -1;
 static int  stdin_eof = 0;
+
+/* 事件紀錄（環狀緩衝區）與重繪旗標 */
+static char log_buf[LOG_LINES][LOG_WIDTH];
+static int  log_start = 0, log_count = 0;
+static int  dirty = 0;
+
+/* 本地端倒數：收到 STATE 時記下回合結束的絕對時間（毫秒） */
+static long long turn_deadline_ms = 0;
+static int       shown_secs = -1;
+static int       out_lines = 0;     /* 本次重畫至今輸出的換行數 */
+static int       timer_row = 0;     /* 倒數所在的終端機列（1-based），0 = 畫面上沒有 */
 
 /* ------------------------------------------------------------------ */
 /* 小工具                                                               */
@@ -72,12 +93,51 @@ sig_int(int signo)
 static void
 say(const char *fmt, ...)
 {
+    char    buf[MAXLINE];
+    char   *p;
     va_list ap;
 
     va_start(ap, fmt);
-    vprintf(fmt, ap);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    for (p = buf; (p = strchr(p, '\n')) != NULL; p++)
+        out_lines++;
+    fputs(buf, stdout);
     fflush(stdout);
+}
+
+/* 新增一行事件紀錄（不含換行），並標記需要重繪 */
+static void
+logmsg(const char *fmt, ...)
+{
+    va_list ap;
+    int     idx;
+
+    if (log_count < LOG_LINES)
+        idx = (log_start + log_count++) % LOG_LINES;
+    else {
+        idx = log_start;
+        log_start = (log_start + 1) % LOG_LINES;
+    }
+    va_start(ap, fmt);
+    vsnprintf(log_buf[idx], LOG_WIDTH, fmt, ap);
+    va_end(ap);
+    dirty = 1;
+}
+
+static void
+log_clear(void)
+{
+    log_start = log_count = 0;
+}
+
+static long long
+now_ms(void)
+{
+    struct timeval tv;
+
+    gettimeofday(&tv, NULL);
+    return (long long) tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
 /* 送出一整行（msg 不含 '\n'）。失敗代表伺服器已斷線，直接結束。 */
@@ -89,7 +149,7 @@ send_line(const char *msg)
 
     len = snprintf(buf, sizeof(buf), "%s\n", msg);
     if (len < 0 || (size_t) len >= sizeof(buf)) {
-        say("! 指令過長，未送出\n");
+        logmsg("! 指令過長，未送出");
         return;
     }
     if (writen(sockfd, buf, len) != len) {
@@ -244,11 +304,34 @@ dir_text(const char *dir)
 static int
 is_my_turn(void)
 {
-    return g.phase == PH_PLAYING && g.have_state && g.turn == g.my_seat;
+    return g.phase == PH_PLAYING && g.have_state && !g.play_pending &&
+           g.turn == g.my_seat;
+}
+
+/* 目前回合是否需要倒數（輪到的玩家仍連線且存活） */
+static int
+timer_active(void)
+{
+    return g.phase == PH_PLAYING && g.have_state &&
+           g.turn >= 1 && g.turn <= g.n &&
+           g.status[g.turn] == 'C' && g.alive[g.turn];
+}
+
+static int
+secs_left(void)
+{
+    long long   r = turn_deadline_ms - now_ms();
+
+    if (r <= 0)
+        return 0;
+    return (int) ((r + 999) / 1000);    /* 無條件進位：剛收到 STATE 時顯示 30 */
 }
 
 /* ------------------------------------------------------------------ */
 /* 畫面渲染                                                             */
+/*                                                                      */
+/* 每次狀態改變都清除整個畫面後重畫（盤面 + 最近事件 + 提示）；          */
+/* 每秒倒數只就地改寫 timer_row 那一列，不動到使用者正在輸入的那一行。  */
 /* ------------------------------------------------------------------ */
 
 static void
@@ -276,14 +359,15 @@ print_prompt(void)
         break;
     case PH_PLAYING:
         if (!g.have_state)
-            break;
-        if (!g.alive[g.my_seat])
+            say("等待伺服器送出盤面…> ");
+        else if (!g.alive[g.my_seat])
             say("你已淘汰，觀戰中（Ctrl+C 離開）> ");
         else if (g.status[g.my_seat] == 'A')
             say("你目前為託管狀態，輸入 RESUME 取回控制權 > ");
+        else if (g.play_pending)
+            say("已出牌，等待伺服器回應…> ");
         else if (is_my_turn())
-            say(">>> 輪到你了！PLAY <編號 1~%d> [+|-|座位]（剩 %d 秒）> ",
-                g.hand_count, g.time_left);
+            say(">>> 輪到你了！PLAY <編號 1~%d> [+|-|座位] > ", g.hand_count);
         else
             say("等待 [%d] %s 出牌…> ", g.turn, seat_name(g.turn));
         break;
@@ -294,18 +378,30 @@ print_prompt(void)
 }
 
 static void
+render_log(void)
+{
+    int     i;
+
+    if (log_count == 0)
+        return;
+    say("------------------- 最近事件 -------------------\n");
+    for (i = 0; i < log_count; i++)
+        say(" %s\n", log_buf[(log_start + i) % LOG_LINES]);
+    say("-----------------------------------------------\n");
+}
+
+static void
 render_lobby(void)
 {
     int     i;
 
-    say("\n----------------- 大廳 (%d/%d) -----------------\n",
+    say("----------------- 大廳 (%d/%d) -----------------\n",
         g.lobby_count, GL_MAX_PLAYERS);
     for (i = 0; i < g.lobby_count; i++)
         say("  %d. %-16s%s%s\n", i + 1, g.lobby[i],
             i == 0 ? " [房主]" : "",
             strcmp(g.lobby[i], g.my_nick) == 0 ? " (你)" : "");
     say("-----------------------------------------------\n");
-    print_prompt();
 }
 
 static void
@@ -321,41 +417,119 @@ render_hand(void)
     say("\n");
 }
 
+/* 盤面第 TIMER_ROW 列：上一張 / 輪到誰 / 倒數（不含換行） */
+static void
+format_turn_line(char *buf, size_t n)
+{
+    char    tail[64];
+
+    if (g.phase != PH_PLAYING)
+        tail[0] = '\0';
+    else if (g.status[g.turn] == 'C')
+        snprintf(tail, sizeof(tail), "（剩 %d 秒）", secs_left());
+    else
+        snprintf(tail, sizeof(tail), "（%s，伺服器立即代打）",
+                 status_text(g.status[g.turn]));
+    snprintf(buf, n, " 上一張：%-4s        輪到：[%d] %s%s%s",
+             g.last, g.turn, seat_name(g.turn),
+             g.turn == g.my_seat ? "（你）" : "", tail);
+}
+
 static void
 render_board(void)
 {
+    char    line[MAXLINE];
     int     s;
 
-    say("\n================== Online 99 ==================\n");
+    say("================== Online 99 ==================\n");
     say(" 總點數：%2d / 99     方向：%s\n", g.total, dir_text(g.dir));
-    say(" 上一張：%-4s        輪到：[%d] %s%s",
-        g.last, g.turn, seat_name(g.turn), g.turn == g.my_seat ? "（你）" : "");
-    if (g.status[g.turn] == 'C')
-        say("（剩 %d 秒）\n", g.time_left);
-    else
-        say("（%s，伺服器立即代打）\n", status_text(g.status[g.turn]));
+    timer_row = out_lines + 1;      /* 記下這一列的位置，供每秒就地更新 */
+    format_turn_line(line, sizeof(line));
+    say("%s\n", line);
     say(" 玩家：\n");
     for (s = 1; s <= g.n; s++)
         say("   %s [%d] %-16s %-4s  %s%s\n",
-            s == g.turn ? "▶" : " ", s, seat_name(s),
+            s == g.turn && g.phase == PH_PLAYING ? "▶" : " ", s, seat_name(s),
             g.alive[s] ? "存活" : "淘汰", status_text(g.status[s]),
             s == g.my_seat ? "  ← 你" : "");
     if (g.alive[g.my_seat])
         render_hand();
-    say(" 指令：PLAY <編號> | PLAY <編號> +/-（10、Q）| PLAY <編號> <座位>（5）\n");
-    say("       RESUME（解除託管）| LEAVE 或 Ctrl+C（離開）| Ctrl+D（停止輸入、觀戰）\n");
+    if (g.phase == PH_PLAYING) {
+        say(" 指令：PLAY <編號> | PLAY <編號> +/-（10、Q）| PLAY <編號> <座位>（5）\n");
+        say("       RESUME（解除託管）| LEAVE 或 Ctrl+C（離開）| Ctrl+D（停止輸入、觀戰）\n");
+    }
     say("===============================================\n");
+}
+
+/* 清除整個畫面，依目前階段重畫完整版面 */
+static void
+redraw(void)
+{
+    dirty = 0;
+    timer_row = 0;
+    say(ANSI_CLEAR);
+    out_lines = 0;
+    if (g.phase == PH_NICK) {
+        say("================== Online 99 ==================\n");
+        say("                  （Group 24）\n");
+        say("===============================================\n");
+    }
+    render_log();                   /* 事件在上、盤面在下，靠近輸入列 */
+    switch (g.phase) {
+    case PH_NICK:
+        break;
+    case PH_LOBBY:
+        render_lobby();
+        break;
+    case PH_PLAYING:
+        if (g.have_state)
+            render_board();
+        else
+            say("* 牌局開始！共 %d 人，你是座位 [%d]\n", g.n, g.my_seat);
+        break;
+    case PH_OVER:
+        if (g.have_state)
+            render_board();
+        say("################ 牌局結束 ################\n");
+        if (g.winner == 0)
+            say("  無勝者（存活玩家皆已託管）\n");
+        else
+            say("  勝利者：[%d] %s%s\n", g.winner, g.winner_nick,
+                g.winner == g.my_seat ? "  —— 恭喜你獲勝！" : "");
+        say("##########################################\n");
+        break;
+    }
+    shown_secs = timer_active() ? secs_left() : -1;
     print_prompt();
+}
+
+/* 每秒呼叫：只改寫倒數那一列，游標存回原處，不影響正在輸入的文字 */
+static void
+tick_timer(void)
+{
+    char    line[MAXLINE];
+    int     s;
+
+    if (!timer_active() || timer_row <= 0)
+        return;
+    s = secs_left();
+    if (s == shown_secs)
+        return;
+    shown_secs = s;
+    format_turn_line(line, sizeof(line));
+    say("\0337\033[%d;1H\033[2K%s\0338", timer_row, line);
 }
 
 /* ------------------------------------------------------------------ */
 /* 伺服器訊息處理                                                        */
 /* ------------------------------------------------------------------ */
 
+/* 只更新狀態與事件紀錄並設 dirty；實際重繪由主迴圈在處理完整批訊息後統一做一次 */
 static void
 handle_server_line(char *line)
 {
     char    copy[MAXLINE];
+    char    extra[MAXLINE];
     char   *tok[MAX_TOKENS];
     int     nt, i, a, b;
 
@@ -368,7 +542,7 @@ handle_server_line(char *line)
         snprintf(g.my_nick, sizeof(g.my_nick), "%s", tok[1]);
         g.phase = PH_LOBBY;
         g.join_pending = 0;
-        say("\n* 已以暱稱 %s 加入大廳\n", g.my_nick);
+        logmsg("* 已以暱稱 %s 加入大廳", g.my_nick);
 
     } else if (strcmp(tok[0], "LOBBY") == 0 && nt >= 2) {
         if (parse_int(tok[1], &a) < 0)
@@ -376,7 +550,7 @@ handle_server_line(char *line)
         g.lobby_count = 0;
         for (i = 2; i < nt && g.lobby_count < (int) (sizeof(g.lobby) / sizeof(g.lobby[0])); i++)
             snprintf(g.lobby[g.lobby_count++], GL_NICK_MAX + 1, "%s", tok[i]);
-        render_lobby();
+        dirty = 1;
 
     } else if (strcmp(tok[0], "GAMESTART") == 0 && nt >= 3) {
         if (parse_int(tok[1], &a) < 0 || parse_int(tok[2], &b) < 0 ||
@@ -394,12 +568,15 @@ handle_server_line(char *line)
         g.phase = PH_PLAYING;
         g.have_state = 0;
         g.hand_count = 0;
-        say("\n* 牌局開始！共 %d 人，你是座位 [%d]\n", g.n, g.my_seat);
+        g.play_pending = 0;
+        log_clear();                /* 大廳的紀錄不帶進牌局畫面 */
+        logmsg("* 牌局開始！共 %d 人，你是座位 [%d]", g.n, g.my_seat);
 
     } else if (strcmp(tok[0], "HAND") == 0) {
         g.hand_count = 0;
         for (i = 1; i < nt && g.hand_count < MAX_HAND; i++)
             snprintf(g.hand[g.hand_count++], GL_CARD_STR_MAX, "%s", tok[i]);
+        dirty = 1;
 
     } else if (strcmp(tok[0], "STATE") == 0 && nt >= 8) {
         if (parse_int(tok[1], &g.total) < 0 || parse_int(tok[2], &g.turn) < 0 ||
@@ -413,22 +590,24 @@ handle_server_line(char *line)
             if ((size_t) (i - 1) < strlen(tok[7]))
                 g.status[i] = tok[7][i - 1];
         }
-        if (parse_int(tok[6], &g.time_left) < 0)
+        if (parse_int(tok[6], &g.time_left) < 0 || g.time_left < 0)
             g.time_left = 0;
+        turn_deadline_ms = now_ms() + (long long) g.time_left * 1000;
         g.have_state = 1;
-        render_board();
+        g.play_pending = 0;
+        dirty = 1;
 
     } else if (strcmp(tok[0], "PLAYED") == 0 && nt >= 4) {
         if (parse_int(tok[1], &a) < 0 || parse_int(tok[3], &b) < 0)
             return;
-        say("\n> [%d] %s 打出 %s", a, seat_name(a), tok[2]);
+        extra[0] = '\0';
         if (nt >= 5) {
             if (strcmp(tok[4], "+") == 0 || strcmp(tok[4], "-") == 0)
-                say("（%s）", tok[4]);
+                snprintf(extra, sizeof(extra), "（%s）", tok[4]);
             else if (parse_int(tok[4], &i) == 0)
-                say("（指定 [%d] %s）", i, seat_name(i));
+                snprintf(extra, sizeof(extra), "（指定 [%d] %s）", i, seat_name(i));
         }
-        say(" → 總點數 %d\n", b);
+        logmsg("> [%d] %s 打出 %s%s → 總點數 %d", a, seat_name(a), tok[2], extra, b);
         g.total = b;
 
     } else if (strcmp(tok[0], "AUTO") == 0 && nt >= 3) {
@@ -438,7 +617,7 @@ handle_server_line(char *line)
             return;
         if (strcmp(why, "TIMEOUT") == 0)           why = "30 秒逾時";
         else if (strcmp(why, "AUTO_PLAY") == 0)    why = "託管中";
-        say("\n* [%d] %s %s，由伺服器代打\n", a, seat_name(a), why);
+        logmsg("* [%d] %s %s，由伺服器代打", a, seat_name(a), why);
 
     } else if (strcmp(tok[0], "PSTATUS") == 0 && nt >= 3) {
         char c;
@@ -447,51 +626,45 @@ handle_server_line(char *line)
             return;
         c = status_char_from_str(tok[2]);
         g.status[a] = c;
-        say("\n* [%d] %s 狀態變更為：%s\n", a, seat_name(a), status_text(c));
+        logmsg("* [%d] %s 狀態變更為：%s", a, seat_name(a), status_text(c));
         if (a == g.my_seat) {
             if (c == 'A')
-                say("* 你已轉為託管，輪到你時伺服器會立即代打；輸入 RESUME 取回控制權\n");
+                logmsg("* 你已轉為託管，輪到你時伺服器會立即代打；輸入 RESUME 取回控制權");
             else if (c == 'C')
-                say("* 已解除託管，下次輪到你時恢復 30 秒倒數\n");
-            print_prompt();
+                logmsg("* 已解除託管，下次輪到你時恢復 30 秒倒數");
         }
 
     } else if (strcmp(tok[0], "RESHUFFLE") == 0 && nt >= 2) {
-        say("\n* 牌堆用完，棄牌堆重洗（牌堆剩 %s 張）\n", tok[1]);
+        logmsg("* 牌堆用完，棄牌堆重洗（牌堆剩 %s 張）", tok[1]);
 
     } else if (strcmp(tok[0], "ELIM") == 0 && nt >= 2) {
         if (parse_int(tok[1], &a) < 0 || a < 1 || a > g.n)
             return;
         g.alive[a] = 0;
         if (nt >= 3 && strcmp(tok[2], "LEFT") == 0)
-            say("\n* [%d] %s 已離開牌局，判定淘汰（不再代打）\n", a, seat_name(a));
+            logmsg("* [%d] %s 已離開牌局，判定淘汰（不再代打）", a, seat_name(a));
         else if (nt >= 3 && strcmp(tok[2], "DISCONNECTED") == 0)
-            say("\n* [%d] %s 斷線，判定淘汰（不再代打）\n", a, seat_name(a));
+            logmsg("* [%d] %s 斷線，判定淘汰（不再代打）", a, seat_name(a));
         else
-            say("\n* [%d] %s 爆點淘汰！%s\n", a, seat_name(a),
-                a == g.my_seat ? "（你已淘汰，轉為觀戰）" : "");
+            logmsg("* [%d] %s 爆點淘汰！%s", a, seat_name(a),
+                   a == g.my_seat ? "（你已淘汰，轉為觀戰）" : "");
 
     } else if (strcmp(tok[0], "GAMEOVER") == 0 && nt >= 3) {
         if (parse_int(tok[1], &a) < 0)
             return;
         g.phase = PH_OVER;
-        say("\n################ 牌局結束 ################\n");
-        if (a == 0)
-            say("  無勝者（存活玩家皆已託管）\n");
-        else
-            say("  勝利者：[%d] %s%s\n", a, tok[2],
-                a == g.my_seat ? "  —— 恭喜你獲勝！" : "");
-        say("##########################################\n");
-        print_prompt();
+        g.winner = a;
+        snprintf(g.winner_nick, sizeof(g.winner_nick), "%s", tok[2]);
+        dirty = 1;
 
     } else if (strcmp(tok[0], "ERROR") == 0 && nt >= 2) {
         if (g.phase == PH_NICK)
             g.join_pending = 0;
-        say("\n! 錯誤 [%s] %s\n", tok[1], rest_after(copy, 2));
-        print_prompt();
+        g.play_pending = 0;         /* 出牌被拒：仍是自己的回合 */
+        logmsg("! 錯誤 [%s] %s", tok[1], rest_after(copy, 2));
 
     } else if (strcmp(tok[0], "INFO") == 0) {
-        say("\n* %s\n", rest_after(copy, 1));
+        logmsg("* %s", rest_after(copy, 1));
 
     }
     /* 其他不認得的關鍵字：依協定忽略 */
@@ -517,37 +690,41 @@ try_play(const char *idx_s, const char *arg)
     int     idx, t;
 
     if (g.phase != PH_PLAYING) {
-        say("! 牌局尚未開始，無法出牌\n");
+        logmsg("! 牌局尚未開始，無法出牌");
         return;
     }
     if (!g.alive[g.my_seat]) {
-        say("! 你已淘汰，目前為觀戰者，無法出牌\n");
+        logmsg("! 你已淘汰，目前為觀戰者，無法出牌");
         return;
     }
     if (g.status[g.my_seat] == 'A') {
-        say("! 你目前為託管狀態，請先輸入 RESUME 解除託管\n");
+        logmsg("! 你目前為託管狀態，請先輸入 RESUME 解除託管");
+        return;
+    }
+    if (g.play_pending) {
+        logmsg("! 已送出出牌，等待伺服器回應…");
         return;
     }
     if (!is_my_turn()) {
-        say("! 現在輪到 [%d] %s，請等待你的回合（指令已在本地攔截，未送出）\n",
+        logmsg("! 現在輪到 [%d] %s，請等待你的回合（指令已在本地攔截，未送出）",
             g.turn, seat_name(g.turn));
         return;
     }
     if (idx_s == NULL || parse_int(idx_s, &idx) < 0 ||
         idx < 1 || idx > g.hand_count) {
-        say("! 手牌編號須為 1~%d\n", g.hand_count);
+        logmsg("! 手牌編號須為 1~%d", g.hand_count);
         return;
     }
     card_rank(g.hand[idx - 1], rank, sizeof(rank));
     if ((strcmp(rank, "10") == 0 || strcmp(rank, "Q") == 0) &&
         (arg == NULL || (strcmp(arg, "+") != 0 && strcmp(arg, "-") != 0))) {
-        say("! %s 需指定 + 或 -，例如：PLAY %d +\n", g.hand[idx - 1], idx);
+        logmsg("! %s 需指定 + 或 -，例如：PLAY %d +", g.hand[idx - 1], idx);
         return;
     }
     if (strcmp(rank, "5") == 0 &&
         (arg == NULL || parse_int(arg, &t) < 0 || t < 1 || t > g.n ||
          t == g.my_seat || !g.alive[t])) {
-        say("! 5 需指定一位存活中的其他玩家座位，例如：PLAY %d <座位>\n", idx);
+        logmsg("! 5 需指定一位存活中的其他玩家座位，例如：PLAY %d <座位>", idx);
         return;
     }
     if (arg != NULL)
@@ -555,6 +732,7 @@ try_play(const char *idx_s, const char *arg)
     else
         snprintf(msg, sizeof(msg), "PLAY %d", idx);
     send_line(msg);
+    g.play_pending = 1;             /* 收到下一個 STATE 或 ERROR 前不再顯示「輪到你」 */
 }
 
 static void
@@ -565,11 +743,10 @@ handle_stdin_line(char *line)
     char    first[MAXLINE];
     int     nt, dummy;
 
+    dirty = 1;          /* 每按一次 Enter 就重畫，清掉剛輸入的那一行 */
     nt = split_tokens(line, tok, MAX_TOKENS);
-    if (nt == 0) {
-        print_prompt();
+    if (nt == 0)
         return;
-    }
     snprintf(first, sizeof(first), "%s", tok[0]);   /* 保留原始大小寫 */
     upcase(tok[0]);     /* 只轉換關鍵字；暱稱大小寫敏感 */
 
@@ -577,8 +754,7 @@ handle_stdin_line(char *line)
         leave_and_exit("收到離開指令");
 
     if (strcmp(tok[0], "HELP") == 0) {
-        say("指令：JOIN <暱稱> | START | PLAY <編號> [+|-|座位] | RESUME | LEAVE\n");
-        print_prompt();
+        logmsg("指令：JOIN <暱稱> | START | PLAY <編號> [+|-|座位] | RESUME | LEAVE");
         return;
     }
 
@@ -596,12 +772,11 @@ handle_stdin_line(char *line)
             ok = nt == 1;
         }
         if (!ok || !gl_valid_nick(nick)) {
-            say("! 暱稱不合法：1~%d 字元，僅限英數字與底線\n", GL_NICK_MAX);
-            print_prompt();
+            logmsg("! 暱稱不合法：1~%d 字元，僅限英數字與底線", GL_NICK_MAX);
             return;
         }
         if (g.join_pending) {
-            say("! 已送出 JOIN，等待伺服器回應…\n");
+            logmsg("! 已送出 JOIN，等待伺服器回應…");
             return;
         }
         snprintf(msg, sizeof(msg), "JOIN %.*s", GL_NICK_MAX, nick);
@@ -614,11 +789,9 @@ handle_stdin_line(char *line)
         if (strcmp(tok[0], "START") == 0)
             send_line("START");
         else if (strcmp(tok[0], "PLAY") == 0 || parse_int(tok[0], &dummy) == 0)
-            say("! 牌局尚未開始，無法出牌\n");
+            logmsg("! 牌局尚未開始，無法出牌");
         else
-            say("! 大廳中可用指令：START（房主）、LEAVE\n");
-        if (strcmp(tok[0], "START") != 0)
-            print_prompt();
+            logmsg("! 大廳中可用指令：START（房主）、LEAVE");
         return;
 
     case PH_PLAYING:
@@ -626,8 +799,7 @@ handle_stdin_line(char *line)
             if (g.status[g.my_seat] == 'A')
                 send_line("RESUME");
             else {
-                say("! 你目前不是託管狀態，無需 RESUME\n");
-                print_prompt();
+                logmsg("! 你目前不是託管狀態，無需 RESUME");
             }
         } else if (strcmp(tok[0], "PLAY") == 0) {
             try_play(nt >= 2 ? tok[1] : NULL, nt >= 3 ? tok[2] : NULL);
@@ -635,13 +807,12 @@ handle_stdin_line(char *line)
             /* 簡寫：直接輸入 "<編號> [arg]" */
             try_play(tok[0], nt >= 2 ? tok[1] : NULL);
         } else {
-            say("! 未知指令：%s（輸入 HELP 查看指令）\n", tok[0]);
-            print_prompt();
+            logmsg("! 未知指令：%s（輸入 HELP 查看指令）", tok[0]);
         }
         return;
 
     case PH_OVER:
-        say("! 牌局已結束\n");
+        logmsg("! 牌局已結束");
         return;
     }
 }
@@ -658,6 +829,8 @@ main(int argc, char **argv)
     char                sbuf[MAXLINE], kbuf[MAXLINE];
     int                 slen = 0, klen = 0, maxfd, n, port = SERV_PORT;
     char               *nl;
+    struct timeval      tv, *tvp;
+    long long           rem;
 
     if (argc != 2 && argc != 3)
         err_quit("usage: %s <server_ip> [port]", argv[0]);
@@ -675,8 +848,7 @@ main(int argc, char **argv)
     Signal(SIGPIPE, SIG_IGN);       /* 寫入已關閉的連線時改由 writen() 回報 EPIPE */
     Signal(SIGINT, sig_int);
 
-    say("已連線至 %s:%d —— Online 99（Group 24）\n", argv[1], port);
-    print_prompt();
+    logmsg("* 已連線至 %s:%d", argv[1], port);
 
     FD_ZERO(&allset);
     FD_SET(STDIN_FILENO, &allset);
@@ -686,9 +858,33 @@ main(int argc, char **argv)
         if (got_sigint)
             leave_and_exit("收到 Ctrl+C");
 
+        /* 狀態有變：整個畫面重畫；否則只更新倒數秒數 */
+        if (dirty)
+            redraw();
+        else
+            tick_timer();
+
+        /* 倒數中：睡到下一個整秒跳動點（每輪重算，不依賴 select 改寫後的 tv） */
+        tvp = NULL;
+        if (timer_active() && (rem = turn_deadline_ms - now_ms()) > 0) {
+            rem = rem % 1000;
+            if (rem == 0)
+                rem = 1000;
+            tv.tv_sec  = 0;
+            tv.tv_usec = (long) (rem * 1000 + 5000);    /* 多 5ms 確保跨過秒界 */
+            if (tv.tv_usec >= 1000000) {
+                tv.tv_sec  = 1;
+                tv.tv_usec -= 1000000;
+            }
+            tvp = &tv;
+        }
+
         rset = allset;
         maxfd = max(sockfd, stdin_eof ? -1 : STDIN_FILENO);
-        if (select(maxfd + 1, &rset, NULL, NULL, NULL) < 0) {
+        n = select(maxfd + 1, &rset, NULL, NULL, tvp);
+        if (n == 0)
+            continue;               /* 逾時：回到迴圈開頭更新倒數 */
+        if (n < 0) {
             if (errno == EINTR)
                 continue;           /* 迴圈開頭會檢查 got_sigint */
             err_ret("select error");
@@ -702,6 +898,8 @@ main(int argc, char **argv)
                 continue;
             if (n <= 0) {
                 close(sockfd);
+                if (dirty)
+                    redraw();       /* 先把最後收到的訊息（如 GAMEOVER）畫出來 */
                 if (g.phase == PH_OVER) {
                     say("伺服器已關閉連線，程式結束。\n");
                     exit(0);
@@ -737,8 +935,8 @@ main(int argc, char **argv)
                 stdin_eof = 1;
                 FD_CLR(STDIN_FILENO, &allset);
                 if (g.phase == PH_PLAYING)
-                    say("\n* 已進入純觀戰模式（伺服器將自動代打），"
-                        "將持續顯示盤面直到牌局結束\n");
+                    logmsg("* 已進入純觀戰模式（伺服器將自動代打），"
+                           "將持續顯示盤面直到牌局結束");
                 continue;
             }
             klen += n;
@@ -753,7 +951,7 @@ main(int argc, char **argv)
                 memmove(kbuf, nl + 1, klen);
             }
             if (klen >= (int) sizeof(kbuf) - 1) {
-                say("! 輸入過長，已捨棄\n");
+                logmsg("! 輸入過長，已捨棄");
                 klen = 0;
             }
         }
